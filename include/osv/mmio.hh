@@ -31,6 +31,9 @@ u64 mmio_getq(mmioaddr_t addr);
 
 // Map mmio regions
 mmioaddr_t mmio_map(u64 paddr, size_t size_bytes, const char* name);
+#ifdef __x86_64__
+mmioaddr_t mmio_map_wc(u64 paddr, size_t size_bytes, const char* name);
+#endif
 void mmio_unmap(mmioaddr_t addr, size_t size_bytes);
 
 #endif // MMIO_HH

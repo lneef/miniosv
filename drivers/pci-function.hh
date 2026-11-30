@@ -44,6 +44,10 @@ namespace pci {
 
         // map mmio region
         void map();
+#ifdef __x86_64__
+        // map mmio region write-combining
+        void map_wc();
+#endif
         void unmap();
         bool is_mapped();
         mmioaddr_t get_mmio();

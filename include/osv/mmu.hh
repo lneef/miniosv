@@ -269,8 +269,7 @@ bool is_page_aligned(void* addr)
 // The mattr type is defined differently for each architecture
 // and interpreted by the architecture-specific code, and has
 // an architecture-specific meaning.
-// Currently mem_attr is ignored on x86_64. For aarch64 specifics see
-// definitions in arch/aarch64/arch-mmu.hh
+// See the definitions in arch/x64/arch-mmu.hh and arch/aarch64/arch-mmu.hh
 void linear_map(void* virt, phys addr, size_t size, const char* name,
                 size_t slop = mmu::page_size,
                 mattr mem_attr = mmu::mattr_default);

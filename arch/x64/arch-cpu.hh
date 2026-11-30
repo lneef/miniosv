@@ -14,6 +14,7 @@
 #include "osv/pagealloc.hh"
 #include <xmmintrin.h>
 #include "msr.hh"
+#include "pat.hh"
 #include <osv/kernel_config.h>
 
 struct init_stack {
@@ -177,6 +178,8 @@ inline void arch_cpu::init_on_cpu()
         cr4 |= cr4_osxsave;
     }
     write_cr4(cr4);
+
+    mmu::pat_cpu_init();
 
     if (features().xsave) {
         auto bits = xcr0_x87 | xcr0_sse;

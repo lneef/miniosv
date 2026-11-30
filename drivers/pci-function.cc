@@ -37,6 +37,15 @@ namespace pci {
         }
     }
 
+#ifdef __x86_64__
+    void bar::map_wc()
+    {
+        if (_is_mmio) {
+            _addr_mmio = mmio_map_wc(get_addr64(), get_size(), "pci_bar_wc");
+        }
+    }
+#endif
+
     void bar::unmap()
     {
         if ((_is_mmio) && (_addr_mmio != mmio_nullptr)) {

@@ -614,6 +614,7 @@ endif
 
 ifeq ($(arch),x64)
 objects += arch/x64/dmi.o
+objects += arch/x64/pat.o
 objects += arch/x64/ioapic.o
 objects += arch/x64/apic.o
 objects += arch/x64/apic-clock.o

@@ -27,6 +27,7 @@ struct features_type {
     bool avx512f;
     bool rdrand;
     bool clflush;
+    bool pat;
     bool fsgsbase;
     bool repmovsb;
     bool gbpage;

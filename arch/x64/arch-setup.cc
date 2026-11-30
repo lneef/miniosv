@@ -14,6 +14,7 @@
 #include "processor.hh"
 #include "processor-flags.h"
 #include "msr.hh"
+#include "pat.hh"
 #include <osv/elf.hh>
 #include <osv/types.h>
 #include <alloca.h>
@@ -232,6 +233,8 @@ void arch_init_premain()
     osv_boot_unixtime_ns = osv_boot_info->boot_unixtime_ns;
 
     disable_pic();
+
+    mmu::pat_bp_init();
 }
 
 #include "drivers/driver.hh"
