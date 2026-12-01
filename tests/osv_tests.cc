@@ -17,6 +17,7 @@
  */
 
 #include <cstdio>
+#include <osv/drivers_config.h>
 #include <osv/power.hh>
 
 int os_backtrace_main(); 
@@ -26,6 +27,9 @@ int os_stress_main();
 int os_iostream_main();
 int os_memmove_main();
 int os_string_main();
+#if CONF_drivers_ena
+int os_ena_main();
+#endif
 
 extern "C" void osv_app_main()
 {
@@ -44,6 +48,10 @@ extern "C" void osv_app_main()
     printf("\n");
     rc |= os_string_main();
     printf("\n");
+#if CONF_drivers_ena
+    rc |= os_ena_main();
+    printf("\n");
+#endif
     rc |= os_stress_main();
 
     printf("\n######## OSv test application: %s ########\n\n",

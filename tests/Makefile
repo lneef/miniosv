@@ -15,6 +15,7 @@
 #   - os-backtrace : .eh_frame unwinder interrupt-safety test
 #   - os-string    : memset()/memcmp() correctness + throughput
 #   - os-stress    : concurrency / allocator / TLS stress tests
+#   - os-ena       : ENA work request path against a simulated device
 
 app-objects =  tests/osv_tests.o
 app-objects += tests/os-features.o
@@ -24,3 +25,6 @@ app-objects += tests/os-memmove.o
 app-objects += tests/os-backtrace.o
 app-objects += tests/os-string.o
 app-objects += tests/os-stress.o
+ifeq ($(conf_drivers_ena),1)
+app-objects += tests/os-ena.o
+endif
