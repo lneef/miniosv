@@ -50,6 +50,8 @@ struct ena_adapter {
   u32 max_tx_ring_size;
   u32 max_rx_ring_size;
   u32 max_num_io_queues;
+  // Descriptors the device takes for one packet.
+  u16 max_tx_sgl_size;
   u16 max_mtu;
   // The Tx L4 checksum offload needs the pseudo header sum in the packet.
   bool l4_partial;

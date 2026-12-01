@@ -139,6 +139,7 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
     max_rx_queue_size = std::min<u32>(max_queue_ext->max_rx_cq_depth,
                                       max_queue_ext->max_rx_sq_depth);
     max_tx_queue_size = max_queue_ext->max_tx_cq_depth;
+    adapter->max_tx_sgl_size = max_queue_ext->max_per_packet_tx_descs;
 
     if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV) {
       max_tx_queue_size = std::min<u32>(max_tx_queue_size, dev->max_llq_depth);
@@ -151,6 +152,7 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
     max_rx_queue_size =
         std::min<u32>(max_queues->max_cq_depth, max_queues->max_sq_depth);
     max_tx_queue_size = max_queues->max_cq_depth;
+    adapter->max_tx_sgl_size = max_queues->max_packet_tx_descs;
 
     if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV) {
       max_tx_queue_size = std::min<u32>(max_tx_queue_size, dev->max_llq_depth);
@@ -746,14 +748,26 @@ static int create_queue(ena_com_dev *dev, struct ena_com_create_io_ctx *ctx,
 int create_tx_queue(ena_com_dev *dev, u16 index, u16 depth, tx_queue &q,
                     cq &c) {
   struct ena_com_create_io_ctx ctx = {};
+  const u16 max_burst = dev->llq_info.max_entries_in_tx_burst;
   const struct ena_com_io_sq *io_sq;
   int rc;
 
   /* post_send() writes this LLQ layout and no other. */
   if (dev->tx_mem_queue_type != ENA_ADMIN_PLACEMENT_POLICY_DEV ||
       dev->llq_info.desc_list_entry_size != llq_entry_size ||
-      dev->llq_info.descs_num_before_header != llq_descs_before_header)
+      dev->llq_info.descs_num_before_header != llq_descs_before_header ||
+      dev->llq_info.desc_stride_ctrl != ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY)
     return ENA_COM_UNSUPPORTED;
+
+  /* A send of kMaxSGLLen segments: its tx descs and the meta desc must be
+   * within the device's limit, its LLQ entries within one burst.
+   */
+  if (dev->net_device->max_tx_sgl_size <= send_wr::kMaxSGLLen ||
+      (max_burst && max_burst < llq_entries(send_wr::kMaxSGLLen))) {
+    ena_e("Tx limits too small: %u descs per packet, %u entries per burst",
+          dev->net_device->max_tx_sgl_size, max_burst);
+    return ENA_COM_UNSUPPORTED;
+  }
 
   ctx.mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_DEV;
   ctx.direction = ENA_COM_IO_QUEUE_DIRECTION_TX;
@@ -767,7 +781,7 @@ int create_tx_queue(ena_com_dev *dev, u16 index, u16 depth, tx_queue &q,
   io_sq = &dev->io_sq_queues[ctx.qid];
   q = tx_queue{{.db = io_sq->db_addr, .tail = {.depth = depth}},
                io_sq->desc_addr.pbuf_dev_addr,
-               dev->llq_info.max_entries_in_tx_burst};
+               max_burst};
   return 0;
 }
 
