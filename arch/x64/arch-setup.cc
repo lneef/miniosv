@@ -256,7 +256,6 @@ void arch_init_drivers()
     // Initialize all drivers
     hw::driver_manager* drvman = hw::driver_manager::instance();
 #if CONF_drivers_ena
-    ena::driver::discover();
     drvman->register_driver(ena::driver::probe);
 #endif
     boot_time.event("drivers probe");

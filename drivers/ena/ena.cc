@@ -669,11 +669,6 @@ void ena_rss_key_fill(void *key, size_t size) {
  *********************************************************************/
 namespace ena {
 
-void driver::discover() {
-  ena_shim_pci_enumerate(ena_pci_vendor_id, ena_pci_device_ids,
-                         std::size(ena_pci_device_ids));
-}
-
 hw::hw_driver *driver::probe(hw::hw_device *dev) {
   auto *pci_dev = dynamic_cast<pci::device *>(dev);
 

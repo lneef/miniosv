@@ -4,18 +4,14 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
-#include <span>
 #include <string_view>
 
 #include <osv/clock.hh>
 #include <osv/contiguous_alloc.hh>
 #include <osv/debug.h>
-#include <osv/pci.hh>
 #include <osv/sched.hh>
 #include <osv/virt_to_phys.hh>
 
-#include "drivers/device.hh"
-#include "drivers/pci-device.hh"
 #include "processor.hh"
 
 #include "ena_shim.h"
@@ -36,61 +32,7 @@ constexpr logger_severity severity(ena_shim_log_level level) {
   return logger_error;
 }
 
-bool pci_function_registered(u8 bus, u8 slot, u8 func) {
-  bool found = false;
-
-  hw::device_manager::instance()->for_each_device([&](hw::hw_device *dev) {
-    u8 dev_bus, dev_slot, dev_func;
-
-    if (auto *function = dynamic_cast<pci::function *>(dev)) {
-      function->get_bdf(dev_bus, dev_slot, dev_func);
-      found |= dev_bus == bus && dev_slot == slot && dev_func == func;
-    }
-  });
-  return found;
-}
-
 } // namespace
-
-void ena_shim_pci_enumerate(u16 vendor_id, const u16 *device_ids,
-                            size_t nr_device_ids) {
-  constexpr u16 no_function = 0xffff;
-  constexpr unsigned nr_buses = 256, nr_slots = 32, nr_funcs = 8;
-  const std::span ids(device_ids, nr_device_ids);
-
-  for (unsigned bus = 0; bus < nr_buses; bus++) {
-    for (unsigned slot = 0; slot < nr_slots; slot++) {
-      for (unsigned func = 0; func < nr_funcs; func++) {
-        const u16 vendor = pci::read_pci_config_word(
-            bus, slot, func, pci::function::PCI_CFG_VENDOR_ID);
-
-        if (vendor == no_function) {
-          if (func == 0)
-            break;
-          continue;
-        }
-        if (vendor == vendor_id &&
-            std::ranges::find(
-                ids, pci::read_pci_config_word(
-                         bus, slot, func, pci::function::PCI_CFG_DEVICE_ID)) !=
-                ids.end() &&
-            !pci_function_registered(bus, slot, func)) {
-          auto *dev = new pci::device(bus, slot, func);
-
-          if (dev->parse_pci_config())
-            hw::device_manager::instance()->register_device(dev);
-          else
-            delete dev;
-        }
-        if (func == 0 &&
-            !(pci::read_pci_config_byte(bus, slot, func,
-                                        pci::function::PCI_CFG_HEADER_TYPE) &
-              pci::PCI_HEADER_MULTI_FUNC))
-          break;
-      }
-    }
-  }
-}
 
 void ena_shim_log(ena_shim_log_level level, const char *fmt, ...) {
   char msg[256];

@@ -73,9 +73,6 @@ public:
   std::string get_name() const override { return "ena"; }
   void dump_config() override;
 
-  // Registers the devices the kernel's PCI enumeration did not reach. To be
-  // called before the probes run.
-  static void discover();
   static hw::hw_driver *probe(hw::hw_device *dev);
 
 private:

@@ -245,13 +245,6 @@ typedef struct ena_atomic32 {
   __atomic_store_n(&(ptr)->value, (val), __ATOMIC_SEQ_CST)
 #define ATOMIC32_READ(ptr) __atomic_load_n(&(ptr)->value, __ATOMIC_SEQ_CST)
 
-/* The kernel's PCI enumeration stops at the first bus that has devices and
- * only follows the bridges below it. This registers the functions with one of
- * the given ids that it did not reach.
- */
-void ena_shim_pci_enumerate(u16 vendor_id, const u16 *device_ids,
-                            size_t nr_device_ids);
-
 /* The RSS key ena_com installs when it allocates the key (ena.cc). */
 void ena_rss_key_fill(void *key, size_t size);
 
