@@ -156,6 +156,12 @@ conf_interrupt_stack_size=0x2000
 # --- device drivers --------------------------------------------------------
 conf_drivers_acpi=1
 conf_drivers_pci=1
+# The ENA driver maps its LLQ write-combining, which only x64 offers.
+ifeq ($(arch),x64)
+conf_drivers_ena=1
+else
+conf_drivers_ena=0
+endif
 
 ifneq ($(MAKECMDGOALS),clean)
 $(info Building into $(out))
@@ -518,6 +524,12 @@ drivers += drivers/pci-bridge.o
 drivers += drivers/msi.o
 endif
 drivers += drivers/driver.o
+
+ifeq ($(conf_drivers_ena),1)
+drivers += drivers/ena/base/ena_com.o
+drivers += drivers/ena/ena_shim.o
+drivers += drivers/ena/ena.o
+endif
 
 # ACPI is the device-discovery model on both architectures under UEFI boot.
 ifeq ($(conf_drivers_acpi),1)

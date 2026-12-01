@@ -422,6 +422,11 @@ inline void lfence()
     asm volatile("lfence");
 }
 
+inline void mfence()
+{
+    asm volatile("mfence" ::: "memory");
+}
+
 inline bool rdrand(u64* dest)
 {
     unsigned char ok;
