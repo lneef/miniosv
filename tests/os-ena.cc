@@ -56,10 +56,8 @@ template <class Cdesc> struct device_cq {
     }
     return d;
   }
-  ena::cq driver_side() const {
-    return {.ring = reinterpret_cast<const u8 *>(ring.data()),
-            .entry_size = sizeof(Cdesc),
-            .head = {.depth = depth}};
+  ena::cq<Cdesc> driver_side() const {
+    return {.ring = ring.data(), .head = {.depth = depth}};
   }
 };
 
@@ -243,7 +241,7 @@ void test_send_ring() {
   section("post_send stops at a full queue, release() frees it");
   tx_device dev;
   ena::tx_queue q = dev.driver_side();
-  ena::cq c = dev.cq.driver_side();
+  ena::send_cq c = dev.cq.driver_side();
   const auto data = packet(300);
   std::vector<ena::send_wr> wrs;
   std::array<ena::send_wc, depth> wc;
@@ -410,7 +408,7 @@ void check_sgl(std::initializer_list<size_t> lens, size_t nr_bufs, u16 entries,
   constexpr u64 paddr_step = 0x0000'0001'0001'0000;
   tx_device dev;
   ena::tx_queue q = dev.driver_side();
-  ena::cq c = dev.cq.driver_side();
+  ena::send_cq c = dev.cq.driver_side();
   std::vector<std::vector<u8>> segs;
   std::vector<u8> whole;
   ena::send_wr wr{.id = id, .sgl = {}, .sgl_len = u16(lens.size())};
@@ -512,7 +510,7 @@ void test_send_sgl_ring() {
   section("sends of two entries: taken whole or not at all");
   tx_device dev;
   ena::tx_queue q = dev.driver_side(3);
-  ena::cq c = dev.cq.driver_side();
+  ena::send_cq c = dev.cq.driver_side();
   const auto data = packet(600);
   const std::span<const u8> half{data.data(), 300};
   std::array<ena::send_wc, depth> wc;
@@ -570,7 +568,7 @@ void test_send_sgl_laps() {
   constexpr u16 start = 0xffc0;
   tx_device dev;
   ena::tx_queue q = dev.driver_side();
-  ena::cq c = dev.cq.driver_side();
+  ena::send_cq c = dev.cq.driver_side();
   const auto data = packet(300);
   const ena::send_wr one = single(0, data, 0x5000);
   ena::send_wr two = one;
@@ -632,7 +630,7 @@ void test_recv() {
   section("post_recv writes Rx descriptors, poll_recv_cq returns packets");
   rx_device dev;
   ena::rx_queue q = dev.driver_side();
-  ena::cq c = dev.cq.driver_side();
+  ena::recv_cq c = dev.cq.driver_side();
   std::vector<ena::recv_wr> wrs;
   std::array<ena::recv_wc, depth> wc;
 

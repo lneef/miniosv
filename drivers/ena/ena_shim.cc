@@ -68,27 +68,7 @@ void ena_shim_udelay(u64 us) {
 
 void ena_shim_mb() { processor::mfence(); }
 
-bool ena_shim_event_wait(ena_wait_event_t *event, u64 timeout_us) {
-  sched::timer timer(*sched::thread::current());
-
-  timer.set(std::chrono::microseconds(timeout_us));
-  WITH_LOCK(event->mutex) {
-    while (!event->signalled && !timer.expired())
-      event->cond.wait(&event->mutex, &timer);
-    return std::exchange(event->signalled, false);
-  }
-}
-
-void ena_shim_event_signal(ena_wait_event_t *event) {
-  WITH_LOCK(event->mutex) {
-    event->signalled = true;
-    event->cond.wake_all();
-  }
-}
-
-void ena_shim_event_clear(ena_wait_event_t *event) {
-  WITH_LOCK(event->mutex) { event->signalled = false; }
-}
+void ena_shim_load_barrier() { processor::load_barrier(); }
 
 void *ena_shim_alloc_coherent(size_t size, size_t alignment, dma_addr_t *phys) {
   void *virt = memory::alloc_phys_contiguous_aligned(

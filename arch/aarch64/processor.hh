@@ -29,6 +29,20 @@ inline void spin_hint()
     asm volatile ("yield" ::: "memory");
 }
 
+// Loads after it see memory a device wrote no older than the loads before it
+// did (Linux's dma_rmb()).
+inline void load_barrier()
+{
+    asm volatile ("dmb oshld" ::: "memory");
+}
+
+// Stores before it reach memory a device reads, or the device itself, ahead of
+// the stores after it (Linux's dma_wmb()).
+inline void store_barrier()
+{
+    asm volatile ("dmb oshst" ::: "memory");
+}
+
 inline void irq_enable()
 {
     asm volatile ("msr daifclr, #2; isb; " ::: "memory");

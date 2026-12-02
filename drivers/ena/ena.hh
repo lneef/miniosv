@@ -43,13 +43,9 @@ struct ena_adapter {
 
   pci::device *pci_dev;
 
-  // MSI-X vector 0 wakes the control path thread, which serves the admin
-  // completions and the events. The handler itself only sets ctrl_pending.
-  // The vectors of the queue pairs are requested from the same manager.
+  // The admin interrupt (MSI-X entry 0) stays masked: the events are polled
+  // (ena::poll_aenq()). The manager hands out the vectors of the queue pairs.
   std::unique_ptr<interrupt_manager> intr;
-  std::unique_ptr<sched::thread> ctrl_thread;
-  std::atomic<bool> ctrl_pending;
-  std::atomic<bool> closed;
 
   u32 max_tx_ring_size;
   u32 max_rx_ring_size;
@@ -102,6 +98,10 @@ ena_adapter *device(unsigned index);
 // Subscribes to the link change and configuration notification events.
 int aenq_init(ena_adapter *adapter);
 
+// Handles the events the device has posted since the last call. Nothing else
+// does: adapter->link_status only changes here. One caller at a time.
+void poll_aenq(ena_adapter *adapter);
+
 // Runs in interrupt context when the device has new completions for the pair,
 // so it must not block. It may use the pair's queues if nothing else does at
 // the same time. A call without new completions is possible.
@@ -146,9 +146,9 @@ struct qp_irq {
 // the two completion queues share.
 struct qp {
   tx_queue tx;
-  cq tx_cq;
+  send_cq tx_cq;
   rx_queue rx;
-  cq rx_cq;
+  recv_cq rx_cq;
   msix_vector *irq = nullptr;
 };
 

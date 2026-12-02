@@ -6,12 +6,11 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <span>
-
-#include <osv/barrier.hh>
 
 #include "base/ena_plat.h"
 #include "processor.hh"
@@ -79,8 +78,7 @@ struct tx_queue : sq {
   }
 
   void kick() {
-    processor::sfence();
-    barrier();
+    processor::store_barrier();
     *db = tail.idx;
   }
 };
@@ -89,31 +87,43 @@ struct rx_queue : sq {
   ena_eth_io_rx_desc *ring;
 
   void kick() {
-    barrier();
+    processor::store_barrier();
     *db = tail.idx;
   }
 };
 
-// Both completion formats keep the phase bit in the same place.
-static_assert(offsetof(ena_eth_io_rx_cdesc_base, status) == 0);
-static_assert(ENA_ETH_IO_RX_CDESC_BASE_PHASE_SHIFT ==
-              8 * offsetof(ena_eth_io_tx_cdesc, flags));
+// The phase bit of each completion format.
+inline u8 phase(const volatile ena_eth_io_tx_cdesc &d) {
+  return d.flags & ENA_ETH_IO_TX_CDESC_PHASE_MASK;
+}
 
-struct cq {
-  const u8 *ring;
-  u16 entry_size;
+inline u8 phase(const volatile ena_eth_io_rx_cdesc_base &d) {
+  return ENA_FIELD_GET(d.status, ENA_ETH_IO_RX_CDESC_BASE_PHASE_MASK,
+                       ENA_ETH_IO_RX_CDESC_BASE_PHASE_SHIFT);
+}
+
+template <class Cdesc>
+concept completion_desc = requires(const volatile Cdesc &d) {
+  { phase(d) } -> std::same_as<u8>;
+};
+
+template <completion_desc Cdesc> struct cq {
+  const Cdesc *ring;
   ring_pos head;
 
-  const u8 *next() const {
-    const u8 *entry = ring + size_t(head.slot()) * entry_size;
-    const u8 flags = *static_cast<const volatile u8 *>(
-        entry + offsetof(ena_eth_io_tx_cdesc, flags));
-    if ((flags & ENA_ETH_IO_TX_CDESC_PHASE_MASK) != head.phase)
+  const Cdesc *next() const {
+    const Cdesc *entry = &ring[head.slot()];
+
+    if (phase(*entry) != head.phase)
       return nullptr;
-    barrier();
+    // The rest of the entry is only valid once the phase bit is.
+    processor::load_barrier();
     return entry;
   }
 };
+
+using send_cq = cq<ena_eth_io_tx_cdesc>;
+using recv_cq = cq<ena_eth_io_rx_cdesc_base>;
 
 // The protocol indices of the descriptors.
 enum class l3_type : u64 {
@@ -419,30 +429,27 @@ inline size_t post_recv(rx_queue &q, std::span<const recv_wr> wrs) {
 
 // Returns completions only: the caller releases the LLQ entries of each
 // completed send, llq_entries() of its request, with tx_queue::release().
-inline size_t poll_send_cq(cq &c, std::span<send_wc> wc) {
-  cq cur = c;
+inline size_t poll_send_cq(send_cq &c, std::span<send_wc> wc) {
+  send_cq cur = c;
   size_t nr = 0;
 
-  for (const u8 *entry; nr < wc.size() && (entry = cur.next());
-       cur.head.advance()) {
-    ena_eth_io_tx_cdesc d;
-    memcpy(&d, entry, sizeof(d));
-    wc[nr++] = {.id = d.req_id, .status = d.status};
-  }
+  for (const ena_eth_io_tx_cdesc *d; nr < wc.size() && (d = cur.next());
+       cur.head.advance())
+    wc[nr++] = {.id = d->req_id, .status = d->status};
   c.head = cur.head;
   return nr;
 }
 
-inline size_t poll_recv_cq(cq &c, sq &q, std::span<recv_wc> wc) {
+inline size_t poll_recv_cq(recv_cq &c, sq &q, std::span<recv_wc> wc) {
   constexpr u32 whole_packet =
       ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK | ENA_ETH_IO_RX_CDESC_BASE_LAST_MASK;
-  cq cur = c;
+  recv_cq cur = c;
   size_t nr = 0;
 
-  for (const u8 *entry; nr < wc.size() && (entry = cur.next());
-       cur.head.advance()) {
-    ena_eth_io_rx_cdesc_base d;
-    memcpy(&d, entry, sizeof(d));
+  for (const ena_eth_io_rx_cdesc_base *entry;
+       nr < wc.size() && (entry = cur.next()); cur.head.advance()) {
+    const ena_eth_io_rx_cdesc_base d = *entry;
+
     assert((d.status & whole_packet) == whole_packet);
     wc[nr++] = {.id = d.req_id,
                 .len = d.length,

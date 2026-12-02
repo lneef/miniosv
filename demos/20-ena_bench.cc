@@ -268,6 +268,7 @@ void print_stats(port_info &info) {
 
   if (ena::get_basic_stats(info.adapter, stats))
     return;
+  ena::poll_aenq(info.adapter);
   // Rx drops for lack of buffers land in either counter, depending on the
   // device's acceleration support.
   printf("device: rx %lu pkts %lu bytes, tx %lu pkts %lu bytes, "

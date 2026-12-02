@@ -259,8 +259,8 @@ int ena_device_init(struct ena_adapter *adapter,
     goto err_mmio_read_less;
   }
 
-  /* The admin queue is polled until the control path interrupt is set
-   * up.
+  /* The admin queue is always polled. This also masks the admin interrupt,
+   * which the events share, so they are polled as well (ena::poll_aenq()).
    */
   ena_com_set_admin_polling_mode(ena_dev, true);
 
@@ -289,29 +289,6 @@ err_mmio_read_less:
   ena_com_mmio_reg_read_request_destroy(ena_dev);
 
   return rc;
-}
-
-/* Serves the admin completions and the events. Runs in the control path
- * thread.
- */
-void ena_control_path_handler(struct ena_adapter *adapter) {
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
-
-  ena_com_admin_q_comp_intr_handler(ena_dev);
-  ena_com_aenq_intr_handler(ena_dev, adapter);
-}
-
-void ena_control_path_thread(struct ena_adapter *adapter) {
-  while (true) {
-    sched::thread::wait_until([adapter] {
-      return adapter->ctrl_pending.load(std::memory_order_acquire) ||
-             adapter->closed.load(std::memory_order_acquire);
-    });
-    if (adapter->closed.load(std::memory_order_acquire))
-      break;
-    adapter->ctrl_pending.store(false, std::memory_order_release);
-    ena_control_path_handler(adapter);
-  }
 }
 
 /* The Tx path writes large LLQ entries only (ena::llq_entry_size). */
@@ -486,46 +463,20 @@ void ena_unmap_bars(pci::device *dev) {
   }
 }
 
-/* MSI-X vector 0 signals the admin and AENQ queues. Its handler runs in
- * interrupt context and does nothing but wake the control path thread.
+/* MSI-X entry 0 would signal the admin and AENQ queues. The device keeps it
+ * masked, so nothing is bound to it: MSI-X is enabled for the queue pairs
+ * only.
  */
-int ena_request_ctrl_intr(struct ena_adapter *adapter) {
+int ena_enable_msix(struct ena_adapter *adapter) {
   pci::device *pci_dev = adapter->pci_dev;
 
   if (!pci_dev->is_msix())
     return -ENOTSUP;
 
-  adapter->ctrl_thread.reset(
-      sched::thread::make([adapter] { ena_control_path_thread(adapter); },
-                          sched::thread::attr().name("ena-ctrl")));
-  adapter->ctrl_thread->start();
-
   adapter->intr = std::make_unique<interrupt_manager>(pci_dev);
-  if (!adapter->intr->easy_register({{
-          ena_ctrl_msix_entry,
-          [adapter] {
-            adapter->ctrl_pending.store(true, std::memory_order_release);
-          },
-          adapter->ctrl_thread.get(),
-      }})) {
-    adapter->intr.reset();
-    return -EIO;
-  }
+  pci_dev->msix_enable();
 
   return 0;
-}
-
-void ena_release_ctrl_intr(struct ena_adapter *adapter) {
-  if (adapter->intr) {
-    adapter->intr->easy_unregister();
-    adapter->intr.reset();
-  }
-  if (adapter->ctrl_thread) {
-    adapter->closed.store(true, std::memory_order_release);
-    adapter->ctrl_thread->wake();
-    adapter->ctrl_thread->join();
-    adapter->ctrl_thread.reset();
-  }
 }
 
 int ena_dev_init(struct ena_adapter *adapter) {
@@ -542,7 +493,6 @@ int ena_dev_init(struct ena_adapter *adapter) {
     return -ENXIO;
   }
   ena_dev->reg_bar = static_cast<u8 *>(regs);
-  ena_dev->net_device = adapter;
 
   /* The LLQ is written with 64-bit stores that the CPU may merge. The
    * memory BAR may be missing on devices without LLQ.
@@ -598,18 +548,15 @@ int ena_dev_init(struct ena_adapter *adapter) {
   if (unlikely(rc != 0))
     goto err_rss_destroy;
 
-  rc = ena_request_ctrl_intr(adapter);
+  rc = ena_enable_msix(adapter);
   if (unlikely(rc < 0)) {
-    ena_e("Failed to register control path interrupt");
-    goto err_ctrl_intr;
+    ena_e("Failed to enable MSI-X");
+    goto err_rss_destroy;
   }
-  ena_com_set_admin_polling_mode(ena_dev, false);
   ena_com_admin_aenq_enable(ena_dev);
 
   return 0;
 
-err_ctrl_intr:
-  ena_release_ctrl_intr(adapter);
 err_rss_destroy:
   ena_com_rss_destroy(ena_dev);
 err_device_destroy:
@@ -655,7 +602,7 @@ void ena_remove(struct ena_adapter *adapter) {
   ena_com_set_admin_running_state(ena_dev, false);
   ena_com_abort_admin_commands(ena_dev);
   ena_com_wait_for_abort_completion(ena_dev);
-  ena_release_ctrl_intr(adapter);
+  adapter->intr.reset();
 
   ena_com_rss_destroy(ena_dev);
   ena_com_delete_host_info(ena_dev);
@@ -712,7 +659,7 @@ ena_adapter *device(unsigned index) {
   return index < ena_adapters.size() ? ena_adapters[index] : nullptr;
 }
 
-/* The probe has set up the queue, the handlers and the interrupt. */
+/* The probe has set up the queue and the handlers. */
 int aenq_init(ena_adapter *adapter) {
   int rc;
 
@@ -723,8 +670,13 @@ int aenq_init(ena_adapter *adapter) {
   return rc;
 }
 
+void poll_aenq(ena_adapter *adapter) {
+  ena_com_aenq_intr_handler(&adapter->ena_dev, adapter);
+}
+
+template <completion_desc Cdesc>
 static int create_queue(ena_com_dev *dev, struct ena_com_create_io_ctx *ctx,
-                        u32 max_depth, cq &c) {
+                        u32 max_depth, cq<Cdesc> &c) {
   const struct ena_com_io_cq *io_cq;
   int rc;
 
@@ -739,16 +691,16 @@ static int create_queue(ena_com_dev *dev, struct ena_com_create_io_ctx *ctx,
   }
 
   io_cq = &dev->io_cq_queues[ctx->qid];
-  c = cq{
-      .ring = io_cq->cdesc_addr.virt_addr,
-      .entry_size = io_cq->cdesc_entry_size_in_bytes,
+  assert(io_cq->cdesc_entry_size_in_bytes == sizeof(Cdesc));
+  c = {
+      .ring = reinterpret_cast<const Cdesc *>(io_cq->cdesc_addr.virt_addr),
       .head = {.depth = ctx->queue_size},
   };
   return 0;
 }
 
 static int create_tx_queue(ena_adapter *adapter, u16 index, u16 depth,
-                           u32 msix_entry, tx_queue &q, cq &c) {
+                           u32 msix_entry, tx_queue &q, send_cq &c) {
   ena_com_dev *dev = &adapter->ena_dev;
   struct ena_com_create_io_ctx ctx = {};
   const u16 max_burst = dev->llq_info.max_entries_in_tx_burst;
@@ -790,7 +742,7 @@ static int create_tx_queue(ena_adapter *adapter, u16 index, u16 depth,
 }
 
 static int create_rx_queue(ena_adapter *adapter, u16 index, u16 depth,
-                           u32 msix_entry, rx_queue &q, cq &c) {
+                           u32 msix_entry, rx_queue &q, recv_cq &c) {
   ena_com_dev *dev = &adapter->ena_dev;
   struct ena_com_create_io_ctx ctx = {};
   const struct ena_com_io_sq *io_sq;

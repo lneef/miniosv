@@ -6,13 +6,14 @@
  * and in ena_shim.cc. The header is included from C (ena_com.c) and from C++.
  *
  * Nothing of ena_com that locks or waits runs in interrupt context: the control
- * path's MSI-X handler only wakes its thread, a queue pair's only writes the
- * unmask register (ena.cc). Locks and wait events may therefore block.
+ * path is polled, a queue pair's MSI-X handler only writes the unmask register
+ * (ena.cc). Locks may therefore block.
  */
 
 #ifndef ENA_SHIM_H_
 #define ENA_SHIM_H_
 
+#include "osv/barrier.hh"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -21,7 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <osv/condvar.h>
 #include <osv/mutex.h>
 #include <osv/types.h>
 
@@ -29,8 +29,6 @@
 extern "C" {
 #endif
 
-struct ena_adapter;
-typedef struct ena_adapter ena_netdev;
 typedef u64 dma_addr_t;
 typedef void *ena_mem_handle_t;
 
@@ -45,7 +43,6 @@ typedef void *ena_mem_handle_t;
 
 #define ENA_ADMIN_OS_DPDK 3
 
-#define SZ_256 (256U)
 #define SZ_4K (4096U)
 #define ENA_CACHE_LINE_SIZE 64
 #define ENA_CDESC_RING_SIZE_ALIGNMENT (1 << 12)
@@ -61,7 +58,6 @@ typedef void *ena_mem_handle_t;
 #endif
 
 #define ENA_TOUCH(x) ((void)(x))
-#define prefetchw(x) __builtin_prefetch((x), 1)
 
 #define BIT(nr) (UINT32_C(1) << (nr))
 #define BIT64(nr) (UINT64_C(1) << (nr))
@@ -106,8 +102,8 @@ void ena_shim_log(enum ena_shim_log_level level, const char *fmt, ...);
 #define ENA_WARN(cond, dev, format, ...)                                       \
   do {                                                                         \
     if (unlikely(cond))                                                        \
-      ena_trc_err(dev, "Warn failed on %s:%d:" format, __func__,               \
-                  __LINE__, ##__VA_ARGS__);                                    \
+      ena_trc_err(dev, "Warn failed on %s:%d:" format, __func__, __LINE__,     \
+                  ##__VA_ARGS__);                                              \
   } while (0)
 
 /* Time, in microseconds of uptime. */
@@ -136,30 +132,6 @@ typedef mutex_t ena_spinlock_t;
 #define ENA_SPINLOCK_LOCK(lock, flags) (ENA_TOUCH(flags), mutex_lock(&(lock)))
 #define ENA_SPINLOCK_UNLOCK(lock, flags)                                       \
   (ENA_TOUCH(flags), mutex_unlock(&(lock)))
-
-/* A binary event with a timed wait. A signal that arrives before the wait is
- * kept. All-zero is the initial state.
- */
-typedef struct ena_wait_event {
-  mutex_t mutex;
-  condvar_t cond;
-  bool signalled;
-} ena_wait_event_t;
-
-/* Returns false on timeout. Consumes the signal. */
-bool ena_shim_event_wait(ena_wait_event_t *event, u64 timeout_us);
-void ena_shim_event_signal(ena_wait_event_t *event);
-void ena_shim_event_clear(ena_wait_event_t *event);
-
-#define ENA_WAIT_EVENT_INIT(event) memset(&(event), 0, sizeof(event))
-#define ENA_WAIT_EVENT_WAIT(event, timeout_us)                                 \
-  do {                                                                         \
-    if (unlikely(!ena_shim_event_wait(&(event), (timeout_us))))                \
-      ena_trc_err(NULL, "Timeout waiting for " #event "\n");                   \
-  } while (0)
-#define ENA_WAIT_EVENT_SIGNAL(event) ena_shim_event_signal(&(event))
-#define ENA_WAIT_EVENT_CLEAR(event) ena_shim_event_clear(&(event))
-#define ENA_WAIT_EVENTS_DESTROY(admin_queue) ENA_TOUCH(admin_queue)
 
 /* Zeroed, physically contiguous memory for the device. The handle is the
  * virtual address. There is one NUMA domain, so node arguments are ignored.
@@ -206,7 +178,7 @@ void ena_shim_free_coherent(void *virt);
  * keeps the compiler from moving stores to queue memory behind a doorbell.
  */
 static inline void ena_shim_write32(u32 value, volatile void *reg) {
-  __asm__ __volatile__("" ::: "memory");
+  barrier();
   *(volatile u32 *)reg = value;
 }
 
@@ -221,13 +193,14 @@ static inline u32 ena_shim_read32(const volatile void *reg) {
 #define ENA_REG_READ32(bus, reg) (ENA_TOUCH(bus), ena_shim_read32(reg))
 #define ENA_DB_SYNC(handle) ENA_TOUCH(handle)
 
-/* The control path is not time critical, so every barrier is a full one: an
- * mfence, which is what upstream's mb() is on x86.
+/* ena_com.c is C, so it reaches the barriers of processor.hh through
+ * ena_shim.cc.
  */
 void ena_shim_mb(void);
+void ena_shim_load_barrier(void);
 
 #define mb() ena_shim_mb()
-#define dma_rmb() mb()
+#define dma_rmb() ena_shim_load_barrier()
 #define mmiowb()
 
 #define READ_ONCE(var) (*((volatile __typeof__(var) *)(&(var))))
