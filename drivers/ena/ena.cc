@@ -10,9 +10,11 @@
 #include <cerrno>
 #include <cstring>
 #include <iterator>
+#include <limits>
 
 #include <osv/aligned_new.hh>
 #include <osv/debug.h>
+#include <osv/rcu.hh>
 
 #include "ena.hh"
 
@@ -31,6 +33,14 @@ constexpr const char *ena_host_version = "MiniOSv";
 
 /* max_wide_llq_depth of a device without the double-sized memory BAR. */
 constexpr u32 max_wide_llq_depth_unsupported = 0;
+
+/* What a queue without an interrupt gets as its MSI-X entry, as in the DPDK
+ * driver.
+ */
+constexpr u32 msix_entry_none = std::numeric_limits<u32>::max();
+
+/* apic_driver::compose_msix() takes the destination as u8. */
+constexpr u32 max_msix_apic_id = std::numeric_limits<u8>::max();
 
 constinit std::array<ena_adapter *, 32> ena_adapters{};
 
@@ -490,15 +500,15 @@ int ena_request_ctrl_intr(struct ena_adapter *adapter) {
                           sched::thread::attr().name("ena-ctrl")));
   adapter->ctrl_thread->start();
 
-  adapter->ctrl_intr = std::make_unique<interrupt_manager>(pci_dev);
-  if (!adapter->ctrl_intr->easy_register({{
+  adapter->intr = std::make_unique<interrupt_manager>(pci_dev);
+  if (!adapter->intr->easy_register({{
           ena_ctrl_msix_entry,
           [adapter] {
             adapter->ctrl_pending.store(true, std::memory_order_release);
           },
           adapter->ctrl_thread.get(),
       }})) {
-    adapter->ctrl_intr.reset();
+    adapter->intr.reset();
     return -EIO;
   }
 
@@ -506,9 +516,9 @@ int ena_request_ctrl_intr(struct ena_adapter *adapter) {
 }
 
 void ena_release_ctrl_intr(struct ena_adapter *adapter) {
-  if (adapter->ctrl_intr) {
-    adapter->ctrl_intr->easy_unregister();
-    adapter->ctrl_intr.reset();
+  if (adapter->intr) {
+    adapter->intr->easy_unregister();
+    adapter->intr.reset();
   }
   if (adapter->ctrl_thread) {
     adapter->closed.store(true, std::memory_order_release);
@@ -722,9 +732,6 @@ static int create_queue(ena_com_dev *dev, struct ena_com_create_io_ctx *ctx,
   if (!std::has_single_bit(ctx->queue_size) || ctx->queue_size > max_depth)
     return ENA_COM_INVAL;
 
-  /* Completions are polled. */
-  ctx->msix_vector = -1;
-
   rc = ena_com_create_io_queue(dev, ctx);
   if (rc) {
     ena_e("Failed to create IO queue (qid:%d), rc: %d", ctx->qid, rc);
@@ -740,8 +747,9 @@ static int create_queue(ena_com_dev *dev, struct ena_com_create_io_ctx *ctx,
   return 0;
 }
 
-int create_tx_queue(ena_com_dev *dev, u16 index, u16 depth, tx_queue &q,
-                    cq &c) {
+static int create_tx_queue(ena_adapter *adapter, u16 index, u16 depth,
+                           u32 msix_entry, tx_queue &q, cq &c) {
+  ena_com_dev *dev = &adapter->ena_dev;
   struct ena_com_create_io_ctx ctx = {};
   const u16 max_burst = dev->llq_info.max_entries_in_tx_burst;
   const struct ena_com_io_sq *io_sq;
@@ -757,10 +765,10 @@ int create_tx_queue(ena_com_dev *dev, u16 index, u16 depth, tx_queue &q,
   /* A send of kMaxSGLLen segments: its tx descs and the meta desc must be
    * within the device's limit, its LLQ entries within one burst.
    */
-  if (dev->net_device->max_tx_sgl_size <= send_wr::kMaxSGLLen ||
+  if (adapter->max_tx_sgl_size <= send_wr::kMaxSGLLen ||
       (max_burst && max_burst < llq_entries(send_wr::kMaxSGLLen))) {
     ena_e("Tx limits too small: %u descs per packet, %u entries per burst",
-          dev->net_device->max_tx_sgl_size, max_burst);
+          adapter->max_tx_sgl_size, max_burst);
     return ENA_COM_UNSUPPORTED;
   }
 
@@ -768,8 +776,9 @@ int create_tx_queue(ena_com_dev *dev, u16 index, u16 depth, tx_queue &q,
   ctx.direction = ENA_COM_IO_QUEUE_DIRECTION_TX;
   ctx.queue_size = depth;
   ctx.qid = ENA_IO_TXQ_IDX(index);
+  ctx.msix_vector = msix_entry;
 
-  rc = create_queue(dev, &ctx, dev->net_device->max_tx_ring_size, c);
+  rc = create_queue(dev, &ctx, adapter->max_tx_ring_size, c);
   if (rc)
     return rc;
 
@@ -780,8 +789,9 @@ int create_tx_queue(ena_com_dev *dev, u16 index, u16 depth, tx_queue &q,
   return 0;
 }
 
-int create_rx_queue(ena_com_dev *dev, u16 index, u16 depth, rx_queue &q,
-                    cq &c) {
+static int create_rx_queue(ena_adapter *adapter, u16 index, u16 depth,
+                           u32 msix_entry, rx_queue &q, cq &c) {
+  ena_com_dev *dev = &adapter->ena_dev;
   struct ena_com_create_io_ctx ctx = {};
   const struct ena_com_io_sq *io_sq;
   int rc;
@@ -790,8 +800,9 @@ int create_rx_queue(ena_com_dev *dev, u16 index, u16 depth, rx_queue &q,
   ctx.direction = ENA_COM_IO_QUEUE_DIRECTION_RX;
   ctx.queue_size = depth;
   ctx.qid = ENA_IO_RXQ_IDX(index);
+  ctx.msix_vector = msix_entry;
 
-  rc = create_queue(dev, &ctx, dev->net_device->max_rx_ring_size, c);
+  rc = create_queue(dev, &ctx, adapter->max_rx_ring_size, c);
   if (rc)
     return rc;
 
@@ -802,7 +813,107 @@ int create_rx_queue(ena_com_dev *dev, u16 index, u16 depth, rx_queue &q,
   return 0;
 }
 
-int rss_init(ena_com_dev *dev, u16 nr_rx_queues) {
+/* Binds the pair's MSI-X entry to a vector that runs `irq`. The entry stays
+ * masked.
+ */
+static int request_io_irq(ena_adapter *adapter, u16 index, sched::cpu *cpu,
+                          const qp_irq &irq, msix_vector *&vector) {
+  const unsigned entry = ENA_IO_IRQ_IDX(index);
+
+  if (entry >= adapter->pci_dev->msix_get_num_entries()) {
+    ena_e("No MSI-X entry for queue pair %u", index);
+    return ENA_COM_NO_SPACE;
+  }
+  if (cpu && cpu->arch.apic_id > max_msix_apic_id) {
+    ena_e("MSI-X cannot reach CPU %u, APIC ID %u", cpu->id, cpu->arch.apic_id);
+    return ENA_COM_UNSUPPORTED;
+  }
+
+  const auto vectors = adapter->intr->request_vectors(1);
+  if (vectors.empty())
+    return ENA_COM_NO_SPACE;
+
+  adapter->intr->assign_isr(vectors.front(), irq);
+  if (!adapter->intr->setup_entry(entry, vectors.front())) {
+    adapter->intr->free_vectors(vectors);
+    return -EIO;
+  }
+  /* The entry may only be written while it is masked. */
+  if (cpu)
+    vectors.front()->set_affinity(cpu);
+
+  vector = vectors.front();
+  return 0;
+}
+
+int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
+  ena_com_dev *dev = &adapter->ena_dev;
+  u32 msix_entry = msix_entry_none;
+  int rc;
+
+  if (index >= adapter->max_num_io_queues)
+    return ENA_COM_INVAL;
+
+  /* As in Linux' ena_unmask_interrupt(), the Tx CQ reaches the vector. */
+  qp_irq irq{attr.irq, attr.irq_ctx, &dev->io_cq_queues[ENA_IO_TXQ_IDX(index)]};
+
+  q.irq = nullptr;
+  if (attr.irq) {
+    rc = request_io_irq(adapter, index, attr.irq_cpu, irq, q.irq);
+    if (rc)
+      return rc;
+    msix_entry = ENA_IO_IRQ_IDX(index);
+  }
+
+  rc =
+      create_tx_queue(adapter, index, attr.tx_depth, msix_entry, q.tx, q.tx_cq);
+  if (rc)
+    goto err_free_irq;
+
+  rc =
+      create_rx_queue(adapter, index, attr.rx_depth, msix_entry, q.rx, q.rx_cq);
+  if (rc)
+    goto err_destroy_tx;
+
+  /* The pair is complete, so the handler may run from here on. */
+  if (q.irq) {
+    irq.unmask();
+    q.irq->msix_unmask_entries();
+  }
+  return 0;
+
+err_destroy_tx:
+  ena_com_destroy_io_queue(dev, ENA_IO_TXQ_IDX(index));
+err_free_irq:
+  if (q.irq) {
+    adapter->intr->free_vectors({q.irq});
+    q.irq = nullptr;
+  }
+  return rc;
+}
+
+void destroy_qp(ena_adapter *adapter, u16 index, qp &q) {
+  ena_com_dev *dev = &adapter->ena_dev;
+
+  /* The handler uses the queues and unmasks, so it is stopped first.
+   * Interrupts are handled inside an RCU read section.
+   */
+  if (q.irq) {
+    q.irq->msix_mask_entries();
+    osv::rcu_synchronize();
+  }
+
+  ena_com_destroy_io_queue(dev, ENA_IO_TXQ_IDX(index));
+  ena_com_destroy_io_queue(dev, ENA_IO_RXQ_IDX(index));
+
+  if (q.irq) {
+    adapter->intr->free_vectors({q.irq});
+    q.irq = nullptr;
+  }
+}
+
+int rss_init(ena_adapter *adapter, u16 nr_rx_queues) {
+  ena_com_dev *dev = &adapter->ena_dev;
   int rc;
 
   if (!nr_rx_queues)
@@ -822,6 +933,29 @@ int rss_init(ena_com_dev *dev, u16 nr_rx_queues) {
     ena_e("Failed to set indirection table in the device");
 
   return rc;
+}
+
+int get_basic_stats(ena_adapter *adapter, basic_stats &stats) {
+  constexpr auto merge = [](u32 high, u32 low) {
+    return (u64(high) << 32) | low;
+  };
+  ena_admin_basic_stats raw{};
+  int rc;
+
+  rc = ena_com_get_dev_basic_stats(&adapter->ena_dev, &raw);
+  if (rc)
+    return rc;
+
+  stats = {
+      .rx_pkts = merge(raw.rx_pkts_high, raw.rx_pkts_low),
+      .rx_bytes = merge(raw.rx_bytes_high, raw.rx_bytes_low),
+      .tx_pkts = merge(raw.tx_pkts_high, raw.tx_pkts_low),
+      .tx_bytes = merge(raw.tx_bytes_high, raw.tx_bytes_low),
+      .rx_drops = merge(raw.rx_drops_high, raw.rx_drops_low),
+      .rx_overruns = merge(raw.rx_overruns_high, raw.rx_overruns_low),
+      .tx_drops = merge(raw.tx_drops_high, raw.tx_drops_low),
+  };
+  return 0;
 }
 
 } // namespace ena

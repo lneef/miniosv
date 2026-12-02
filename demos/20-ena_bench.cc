@@ -8,12 +8,14 @@
 // its sender and needs no addresses. Ping needs the peer's addresses below.
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <endian.h>
 #include <memory>
+#include <new>
 #include <span>
 #include <vector>
 
@@ -40,6 +42,9 @@ struct benchmark_config {
   u16 burst_size = 32;
   u16 nb_cores = 1;
   u16 port = 1234;
+  // Pong and receive sleep until the queue pair's interrupt instead of
+  // polling an empty completion queue.
+  bool irq = false;
   // Ping only: the peer, and the size of the IP packets to send.
   u8 dst_mac[mac_len] = {};
   u8 src_ip[4] = {10, 0, 0, 1};
@@ -93,8 +98,8 @@ struct [[gnu::packed]] frame {
 constexpr ena::tx_meta udp_offload_base{
     .l3_csum = 1,
     .l4_csum = 1,
-    .l3_proto = ENA_ETH_IO_L3_PROTO_IPV4,
-    .l4_proto = ENA_ETH_IO_L4_PROTO_UDP,
+    .l3_proto = ena::l3_type::ipv4,
+    .l4_proto = ena::l4_type::udp,
     .l3_hdr_off = sizeof(ether_hdr),
     .l3_hdr_len = sizeof(ipv4_hdr),
 };
@@ -153,21 +158,56 @@ struct buffer_pool {
 };
 
 struct thread_block {
-  ena::tx_queue txq;
-  ena::cq tx_cq;
-  ena::rx_queue rxq;
-  ena::cq rx_cq;
+  ena::qp qp;
   buffer_pool rx_pool; // posted to the Rx queue; pong sends them back out
   buffer_pool tx_pool; // the packets ping builds
   u64 ns = 0, pkts = 0, faulty = 0;
+  // Interrupt mode. The handler counts, flags the interrupt and wakes the
+  // thread, which is not there yet when the first interrupt can fire.
+  std::atomic<sched::thread *> thread = nullptr;
+  std::atomic<bool> irq_pending = false;
+  u64 irqs = 0;
+
+  static void on_irq(void *ctx) {
+    auto *tb = static_cast<thread_block *>(ctx);
+
+    ++tb->irqs;
+    tb->irq_pending.store(true, std::memory_order_release);
+    if (sched::thread *t = tb->thread.load(std::memory_order_acquire))
+      t->wake_with_irq_disabled();
+  }
+
+  // Called after an empty poll. Returns once an interrupt has fired since
+  // the previous call or the run is over. The flag is cleared before the
+  // caller polls again, so no completion is slept on.
+  void idle(u64 end_ns) {
+    if (!config.irq)
+      return;
+    sched::timer timeout(*sched::thread::current());
+
+    timeout.set(
+        osv::clock::uptime::time_point(std::chrono::nanoseconds(end_ns)));
+    sched::thread::wait_until([&] {
+      return irq_pending.load(std::memory_order_acquire) || timeout.expired();
+    });
+    irq_pending.store(false, std::memory_order_release);
+  }
 
   ena::recv_wr rx_wr(u16 id) const {
     return {.id = id, .len = u16(rx_pool.buf_size), .paddr = rx_pool.phys(id)};
   }
 
+  // Every send is one buffer, so it takes one LLQ entry.
+  static ena::send_wr tx_wr(u16 id, const u8 *pkt, u16 len, u64 paddr) {
+    return {.id = id,
+            .sgl = {{{.paddr = paddr, .buf = pkt, .len = len}}},
+            .sgl_len = 1,
+            .meta = udp_offload(*reinterpret_cast<const frame *>(pkt))};
+  }
+
   // Cannot be full: there are fewer buffers than queue entries.
   void post_rx(std::span<const ena::recv_wr> wrs) {
-    [[maybe_unused]] size_t posted = ena::post_recv(rxq, wrs);
+    [[maybe_unused]] size_t posted = ena::post_recv(qp.rx, wrs);
     assert(posted == wrs.size());
   }
 };
@@ -180,10 +220,7 @@ struct port_info {
 
 // One of our datagrams whose checksums the device did not find bad.
 bool verify_packet(const ena::recv_wc &wc, const u8 *pkt) {
-  const u32 l3 = wc.status & ENA_ETH_IO_RX_CDESC_BASE_L3_PROTO_IDX_MASK;
-  const u32 l4 =
-      ENA_FIELD_GET(wc.status, ENA_ETH_IO_RX_CDESC_BASE_L4_PROTO_IDX_MASK,
-                    ENA_ETH_IO_RX_CDESC_BASE_L4_PROTO_IDX_SHIFT);
+  const ena::l4_type l4 = wc.l4_proto();
   const auto *f = reinterpret_cast<const frame *>(pkt);
 
   if (wc.len < sizeof(frame))
@@ -192,13 +229,10 @@ bool verify_packet(const ena::recv_wc &wc, const u8 *pkt) {
       f->ip.version_ihl != version_ihl || f->ip.proto != proto_udp ||
       f->udp.dst_port != htobe16(config.port))
     return false;
-  if (l3 == ENA_ETH_IO_L3_PROTO_IPV4 &&
-      (wc.status & ENA_ETH_IO_RX_CDESC_BASE_L3_CSUM_ERR_MASK))
+  if (wc.l3_proto() == ena::l3_type::ipv4 && wc.l3_csum_err())
     return false;
-  if ((l4 == ENA_ETH_IO_L4_PROTO_TCP || l4 == ENA_ETH_IO_L4_PROTO_UDP) &&
-      !(wc.status & ENA_ETH_IO_RX_CDESC_BASE_IPV4_FRAG_MASK) &&
-      (wc.status & ENA_ETH_IO_RX_CDESC_BASE_L4_CSUM_CHECKED_MASK) &&
-      (wc.status & ENA_ETH_IO_RX_CDESC_BASE_L4_CSUM_ERR_MASK))
+  if ((l4 == ena::l4_type::tcp || l4 == ena::l4_type::udp) && !wc.ipv4_frag() &&
+      wc.l4_csum_checked() && wc.l4_csum_err())
     return false;
   return true;
 }
@@ -230,22 +264,16 @@ u16 create_packet(const ena_adapter &adapter, u8 *pkt, u64 now_ns) {
 }
 
 void print_stats(port_info &info) {
-  ena_admin_basic_stats stats{};
-  auto merge = [](u32 high, u32 low) { return (u64(high) << 32) | low; };
+  ena::basic_stats stats{};
 
-  if (ena_com_get_dev_basic_stats(&info.adapter->ena_dev, &stats))
+  if (ena::get_basic_stats(info.adapter, stats))
     return;
   // Rx drops for lack of buffers land in either counter, depending on the
   // device's acceleration support.
   printf("device: rx %lu pkts %lu bytes, tx %lu pkts %lu bytes, "
          "rx drops %lu, tx drops %lu, link %s\n",
-         merge(stats.rx_pkts_high, stats.rx_pkts_low),
-         merge(stats.rx_bytes_high, stats.rx_bytes_low),
-         merge(stats.tx_pkts_high, stats.tx_pkts_low),
-         merge(stats.tx_bytes_high, stats.tx_bytes_low),
-         merge(stats.rx_drops_high, stats.rx_drops_low) +
-             merge(stats.rx_overruns_high, stats.rx_overruns_low),
-         merge(stats.tx_drops_high, stats.tx_drops_low),
+         stats.rx_pkts, stats.rx_bytes, stats.tx_pkts, stats.tx_bytes,
+         stats.rx_drops + stats.rx_overruns, stats.tx_drops,
          info.adapter->link_status ? "up" : "down");
 }
 
@@ -256,14 +284,14 @@ bool configure_port(port_info &info) {
     return false;
   }
   ena_adapter *adapter = info.adapter;
-  ena_com_dev *dev = &adapter->ena_dev;
 
   // One depth for both directions: every buffer then fits in either queue.
   info.depth = std::min(
       {ring_depth, adapter->max_rx_ring_size, adapter->max_tx_ring_size});
   // The MTU is the device's maximum, so a receive buffer holds such a frame.
   const u32 buf_size =
-      align_up<u32>(adapter->max_mtu + sizeof(ether_hdr), ENA_CACHE_LINE_SIZE);
+      align_up<u32>(adapter->max_mtu + sizeof(ether_hdr),
+                    std::hardware_destructive_interference_size);
 
   if (config.nb_cores > adapter->max_num_io_queues ||
       config.nb_cores > sched::cpus.size()) {
@@ -283,17 +311,19 @@ bool configure_port(port_info &info) {
       printf("pool create failed\n");
       return false;
     }
-    if (ena::create_rx_queue(dev, i, info.depth, tb.rxq, tb.rx_cq)) {
-      printf("rx queue setup failed\n");
-      return false;
+    ena::qp_attr attr{.tx_depth = info.depth, .rx_depth = info.depth};
+    if (config.irq) {
+      attr.irq = thread_block::on_irq;
+      attr.irq_ctx = &tb;
+      attr.irq_cpu = sched::cpus[i];
     }
-    if (ena::create_tx_queue(dev, i, info.depth, tb.txq, tb.tx_cq)) {
-      printf("tx queue setup failed\n");
+    if (ena::create_qp(adapter, i, attr, tb.qp)) {
+      printf("queue pair setup failed\n");
       return false;
     }
   }
 
-  if (ena::rss_init(dev, config.nb_cores)) {
+  if (ena::rss_init(adapter, config.nb_cores)) {
     printf("rss init failed\n");
     return false;
   }
@@ -308,22 +338,21 @@ bool configure_port(port_info &info) {
 
   printf("%u queue pair(s) of depth %u, %u byte buffers, tx burst limit %u\n",
          config.nb_cores, info.depth, buf_size,
-         info.thread_blocks[0]->txq.max_burst);
+         info.thread_blocks[0]->qp.tx.max_burst);
   return true;
 }
 
 void close_port(port_info &info) {
-  ena_com_dev *dev = &info.adapter->ena_dev;
-  for (u16 i = 0; i < info.thread_blocks.size(); ++i) {
-    ena_com_destroy_io_queue(dev, ENA_IO_TXQ_IDX(i));
-    ena_com_destroy_io_queue(dev, ENA_IO_RXQ_IDX(i));
-  }
+  for (u16 i = 0; i < info.thread_blocks.size(); ++i)
+    ena::destroy_qp(info.adapter, i, info.thread_blocks[i]->qp);
 }
 
-// Hands the buffers of completed sends back to their owner.
+// Hands the buffers of completed sends back to their owner and their LLQ
+// entries back to the queue.
 template <typename F>
 void reap_sends(thread_block &tb, std::span<ena::send_wc> wc, F &&done) {
-  size_t nr = ena::poll_send_cq(tb.tx_cq, tb.txq, wc);
+  size_t nr = ena::poll_send_cq(tb.qp.tx_cq, wc);
+  tb.qp.tx.release(nr * ena::llq_entries(1));
   for (size_t i = 0; i < nr; ++i)
     done(wc[i].id);
 }
@@ -346,17 +375,13 @@ void lcore_ping(port_info &info, thread_block &tb) {
     for (u16 id : free_tx) {
       u8 *pkt = tb.tx_pool.virt(id);
       u16 len = create_packet(*info.adapter, pkt, now);
-      swr.push_back(
-          {.id = id,
-           .data = {pkt, len},
-           .paddr = tb.tx_pool.phys(id),
-           .meta = udp_offload(*reinterpret_cast<const frame *>(pkt))});
+      swr.push_back(tb.tx_wr(id, pkt, len, tb.tx_pool.phys(id)));
     }
     // The ids of the requests that did not fit stay free.
-    size_t nb_tx = ena::post_send(tb.txq, swr);
+    size_t nb_tx = ena::post_send(tb.qp.tx, swr);
     free_tx.erase(free_tx.begin(), free_tx.begin() + nb_tx);
     do {
-      size_t nb_rx = ena::poll_recv_cq(tb.rx_cq, tb.rxq, rwc);
+      size_t nb_rx = ena::poll_recv_cq(tb.qp.rx_cq, tb.qp.rx, rwc);
       auto received = uptime_ns();
       rwr.clear();
       for (size_t i = 0; i < nb_rx; ++i) {
@@ -387,7 +412,7 @@ void lcore_pong(port_info &info, thread_block &tb) {
   while (uptime_ns() < end) {
     swr.clear();
     rwr.clear();
-    size_t nb_rx = ena::poll_recv_cq(tb.rx_cq, tb.rxq, rwc);
+    size_t nb_rx = ena::poll_recv_cq(tb.qp.rx_cq, tb.qp.rx, rwc);
     for (size_t i = 0; i < nb_rx; ++i) {
       const ena::recv_wc &wc = rwc[i];
       u8 *pkt = tb.rx_pool.virt(wc.id) + wc.offset;
@@ -403,17 +428,17 @@ void lcore_pong(port_info &info, thread_block &tb) {
       std::swap(f->udp.src_port, f->udp.dst_port);
       f->ip.ttl = ttl;
       offload_checksums(info.adapter->l4_partial, *f);
-      swr.push_back({.id = wc.id,
-                     .data = {pkt, wc.len},
-                     .paddr = tb.rx_pool.phys(wc.id) + wc.offset,
-                     .meta = udp_offload(*f)});
+      swr.push_back(
+          tb.tx_wr(wc.id, pkt, wc.len, tb.rx_pool.phys(wc.id) + wc.offset));
     }
     // Cannot be full: the queues are as deep as there are buffers.
-    [[maybe_unused]] size_t sent = ena::post_send(tb.txq, swr);
+    [[maybe_unused]] size_t sent = ena::post_send(tb.qp.tx, swr);
     assert(sent == swr.size());
     tb.pkts += swr.size();
     reap_sends(tb, swc, [&](u16 id) { rwr.push_back(tb.rx_wr(id)); });
     tb.post_rx(rwr);
+    if (!nb_rx)
+      tb.idle(end);
   }
 }
 
@@ -424,9 +449,11 @@ void lcore_recv(port_info &, thread_block &tb) {
   const auto end = begin + config.runtime_s * ns_per_sec;
 
   while (uptime_ns() < end) {
-    size_t nb_rx = ena::poll_recv_cq(tb.rx_cq, tb.rxq, rwc);
-    if (!nb_rx)
+    size_t nb_rx = ena::poll_recv_cq(tb.qp.rx_cq, tb.qp.rx, rwc);
+    if (!nb_rx) {
+      tb.idle(end);
       continue;
+    }
     tb.pkts += nb_rx;
     rwr.clear();
     for (size_t i = 0; i < nb_rx; ++i)
@@ -465,15 +492,19 @@ extern "C" void osv_app_main() {
   std::vector<std::unique_ptr<sched::thread>> threads;
   for (u16 i = 0; i < config.nb_cores; ++i) {
     threads.emplace_back(sched::thread::make(
-        [&info, &tb = *info.thread_blocks[i], lcore_fn] { lcore_fn(info, tb); },
+        [&info, &tb = *info.thread_blocks[i], lcore_fn] {
+          tb.thread.store(sched::thread::current(), std::memory_order_release);
+          lcore_fn(info, tb);
+        },
         sched::thread::attr().pin(sched::cpus[i]).name("ena-bench")));
     threads.back()->start();
   }
   for (auto &t : threads)
     t->join();
 
-  u64 total_ns = 0, total_pkts = 0, max_ns = 0, faulty = 0;
+  u64 total_ns = 0, total_pkts = 0, max_ns = 0, faulty = 0, irqs = 0;
   for (auto &tb : info.thread_blocks) {
+    irqs += tb->irqs;
     total_ns += tb->ns;
     total_pkts += tb->pkts;
     faulty += tb->faulty;
@@ -482,6 +513,8 @@ extern "C" void osv_app_main() {
 
   printf("Packets:%lu\n", total_pkts);
   printf("Faulty:%lu\n", faulty);
+  if (config.irq)
+    printf("Interrupts:%lu\n", irqs);
   if (config.role == opmode::ping && total_pkts) {
     printf("Latency:%.3f us\n", double(total_ns) / 1e3 / double(total_pkts));
     printf("PPS:%.0f\n", double(total_pkts) / double(config.runtime_s));

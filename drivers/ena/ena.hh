@@ -15,6 +15,7 @@
 #include "drivers/pci-device.hh"
 
 #include "base/ena_com.h"
+#include "base/ena_eth_com.h"
 #include "ena_wr.hh"
 
 inline constexpr u16 ena_pci_vendor_id = 0x1d0f;
@@ -34,6 +35,8 @@ inline constexpr unsigned ena_ctrl_msix_entry = 0;
 
 constexpr u16 ENA_IO_TXQ_IDX(u16 q) { return 2 * q; }
 constexpr u16 ENA_IO_RXQ_IDX(u16 q) { return 2 * q + 1; }
+// Both completion queues of pair q signal this MSI-X entry.
+constexpr unsigned ENA_IO_IRQ_IDX(u16 q) { return ena_ctrl_msix_entry + 1 + q; }
 
 struct ena_adapter {
   ena_com_dev ena_dev;
@@ -42,7 +45,8 @@ struct ena_adapter {
 
   // MSI-X vector 0 wakes the control path thread, which serves the admin
   // completions and the events. The handler itself only sets ctrl_pending.
-  std::unique_ptr<interrupt_manager> ctrl_intr;
+  // The vectors of the queue pairs are requested from the same manager.
+  std::unique_ptr<interrupt_manager> intr;
   std::unique_ptr<sched::thread> ctrl_thread;
   std::atomic<bool> ctrl_pending;
   std::atomic<bool> closed;
@@ -79,6 +83,17 @@ private:
   ena_adapter *_adapter;
 };
 
+// The device's counters.
+struct basic_stats {
+  u64 rx_pkts;
+  u64 rx_bytes;
+  u64 tx_pkts;
+  u64 tx_bytes;
+  u64 rx_drops;
+  u64 rx_overruns;
+  u64 tx_drops;
+};
+
 // One-time bring-up, in this order: aenq_init(), the queues, rss_init().
 
 // The index-th probed device, or nullptr.
@@ -87,12 +102,66 @@ ena_adapter *device(unsigned index);
 // Subscribes to the link change and configuration notification events.
 int aenq_init(ena_adapter *adapter);
 
-// Queue pair `index` with `depth` entries, a power of two within the
-// adapter's ring size limit. Destroy with ena_com_destroy_io_queue().
-int create_tx_queue(ena_com_dev *dev, u16 index, u16 depth, tx_queue &q, cq &c);
-int create_rx_queue(ena_com_dev *dev, u16 index, u16 depth, rx_queue &q, cq &c);
+// Runs in interrupt context when the device has new completions for the pair,
+// so it must not block. It may use the pair's queues if nothing else does at
+// the same time. A call without new completions is possible.
+using irq_handler = void (*)(void *ctx);
+
+struct qp_attr {
+  // Entries, powers of two within the adapter's ring size limits.
+  u16 tx_depth;
+  u16 rx_depth;
+  // Fixed for the lifetime of the pair. Without a handler the pair has no
+  // interrupt and its completion queues are polled.
+  irq_handler irq = nullptr;
+  void *irq_ctx = nullptr;
+  // The CPU the interrupt is delivered to. nullptr keeps the kernel's
+  // default, on x64 the CPU with APIC ID 0.
+  sched::cpu *irq_cpu = nullptr;
+};
+
+// The interrupt of a queue pair. The device masks it when it fires; it is
+// unmasked again once the handler has returned.
+struct qp_irq {
+  irq_handler handler;
+  void *ctx;
+  // Both completion queues share the vector, so one of them reaches it.
+  ena_com_io_cq *io_cq;
+
+  // No moderation: the delays are 0 and are not updated.
+  void unmask() const {
+    ena_eth_io_intr_reg intr_reg;
+
+    ena_com_update_intr_reg(&intr_reg, 0, 0, true, true);
+    ena_com_unmask_intr(io_cq, &intr_reg);
+  }
+
+  void operator()() const {
+    handler(ctx);
+    unmask();
+  }
+};
+
+// A Tx queue and an Rx queue with their completion queues, and the interrupt
+// the two completion queues share.
+struct qp {
+  tx_queue tx;
+  cq tx_cq;
+  rx_queue rx;
+  cq rx_cq;
+  msix_vector *irq = nullptr;
+};
+
+// Creates queue pair `index`. With attr.irq the interrupt is registered and
+// unmasked before the call returns. Destroy with destroy_qp().
+int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q);
+// Blocks until a running interrupt handler of the pair has returned.
+void destroy_qp(ena_adapter *adapter, u16 index, qp &q);
 
 // Spreads over Rx queues 0 to nr_rx_queues - 1, which must exist.
-int rss_init(ena_com_dev *dev, u16 nr_rx_queues);
+int rss_init(ena_adapter *adapter, u16 nr_rx_queues);
+
+// Read through the admin queue.
+int get_basic_stats(ena_adapter *adapter, basic_stats &stats);
 
 } // namespace ena

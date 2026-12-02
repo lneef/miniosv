@@ -115,6 +115,19 @@ struct cq {
   }
 };
 
+// The protocol indices of the descriptors.
+enum class l3_type : u64 {
+  unknown = ENA_ETH_IO_L3_PROTO_UNKNOWN,
+  ipv4 = ENA_ETH_IO_L3_PROTO_IPV4,
+  ipv6 = ENA_ETH_IO_L3_PROTO_IPV6,
+};
+
+enum class l4_type : u64 {
+  unknown = ENA_ETH_IO_L4_PROTO_UNKNOWN,
+  tcp = ENA_ETH_IO_L4_PROTO_TCP,
+  udp = ENA_ETH_IO_L4_PROTO_UDP,
+};
+
 // Offload metadata of a send. Each field is as wide as the descriptor field
 // it is written to.
 struct tx_meta {
@@ -122,10 +135,8 @@ struct tx_meta {
   u64 l4_csum : field_bits(ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK);
   u64 tso : field_bits(ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
   u64 df : field_bits(ENA_ETH_IO_TX_DESC_DF_MASK);
-  // ena_eth_io_l3_proto_index
-  u64 l3_proto : field_bits(ENA_ETH_IO_TX_DESC_L3_PROTO_IDX_MASK);
-  // ena_eth_io_l4_proto_index
-  u64 l4_proto : field_bits(ENA_ETH_IO_TX_DESC_L4_PROTO_IDX_MASK);
+  l3_type l3_proto : field_bits(ENA_ETH_IO_TX_DESC_L3_PROTO_IDX_MASK);
+  l4_type l4_proto : field_bits(ENA_ETH_IO_TX_DESC_L4_PROTO_IDX_MASK);
   u64 l3_hdr_off : field_bits(ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_MASK);
   u64 l3_hdr_len : field_bits(ENA_ETH_IO_TX_META_DESC_L3_HDR_LEN_MASK);
   u64 l4_hdr_len_words
@@ -164,6 +175,28 @@ struct recv_wc {
   u16 len;
   u8 offset;  // start of the packet in the buffer
   u32 status; // ena_eth_io_rx_cdesc_base::status
+
+  l3_type l3_proto() const {
+    return l3_type(status & ENA_ETH_IO_RX_CDESC_BASE_L3_PROTO_IDX_MASK);
+  }
+  l4_type l4_proto() const {
+    return l4_type(ENA_FIELD_GET(status,
+                                 ENA_ETH_IO_RX_CDESC_BASE_L4_PROTO_IDX_MASK,
+                                 ENA_ETH_IO_RX_CDESC_BASE_L4_PROTO_IDX_SHIFT));
+  }
+  bool l3_csum_err() const {
+    return status & ENA_ETH_IO_RX_CDESC_BASE_L3_CSUM_ERR_MASK;
+  }
+  // Meaningful only if l4_csum_checked().
+  bool l4_csum_err() const {
+    return status & ENA_ETH_IO_RX_CDESC_BASE_L4_CSUM_ERR_MASK;
+  }
+  bool l4_csum_checked() const {
+    return status & ENA_ETH_IO_RX_CDESC_BASE_L4_CSUM_CHECKED_MASK;
+  }
+  bool ipv4_frag() const {
+    return status & ENA_ETH_IO_RX_CDESC_BASE_IPV4_FRAG_MASK;
+  }
 };
 
 // A part of a send the device reads from memory.

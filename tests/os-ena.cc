@@ -12,7 +12,7 @@
 #include <initializer_list>
 #include <vector>
 
-#include "drivers/ena/ena_wr.hh"
+#include "drivers/ena/ena.hh"
 
 static int g_checks;
 static int g_fails;
@@ -202,8 +202,8 @@ void test_send_meta() {
                                   .l4_csum = 1,
                                   .tso = 1,
                                   .df = 1,
-                                  .l3_proto = ENA_ETH_IO_L3_PROTO_IPV4,
-                                  .l4_proto = ENA_ETH_IO_L4_PROTO_TCP,
+                                  .l3_proto = ena::l3_type::ipv4,
+                                  .l4_proto = ena::l4_type::tcp,
                                   .l3_hdr_off = 14,
                                   .l3_hdr_len = 20,
                                   .l4_hdr_len_words = 5,
@@ -692,6 +692,39 @@ void test_recv() {
   CHECK(ena::poll_recv_cq(c, q, wc) == 0);
 }
 
+// What the handler finds in the unmask register when it runs.
+struct irq_probe {
+  u32 unmask_reg = 0;
+  u32 seen_by_handler = ~u32(0);
+  unsigned calls = 0;
+};
+
+void test_qp_irq() {
+  section("a queue pair interrupt runs its handler, then unmasks");
+  irq_probe probe;
+  ena_com_io_cq io_cq{};
+  io_cq.unmask_reg = &probe.unmask_reg;
+  ena::qp_irq irq{[](void *ctx) {
+                    auto *p = static_cast<irq_probe *>(ctx);
+                    p->seen_by_handler = p->unmask_reg;
+                    ++p->calls;
+                  },
+                  &probe, &io_cq};
+
+  // The unmask carries no delays and marks them as not updated.
+  constexpr u32 unmask =
+      ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK |
+      ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_MASK;
+
+  for (unsigned call = 1; call <= 2; call++) {
+    probe.unmask_reg = 0;
+    irq();
+    CHECK(probe.calls == call);
+    CHECK(probe.seen_by_handler == 0);
+    CHECK(probe.unmask_reg == unmask);
+  }
+}
+
 } // namespace
 
 int os_ena_main() {
@@ -706,6 +739,7 @@ int os_ena_main() {
   test_send_sgl_ring();
   test_send_sgl_laps();
   test_recv();
+  test_qp_irq();
 
   printf("\nran %d checks, %d failure(s)\n", g_checks, g_fails);
   if (g_fails == 0) {

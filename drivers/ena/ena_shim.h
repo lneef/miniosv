@@ -5,8 +5,9 @@
  * ena_com needs and the kernel does not offer in this form is implemented here
  * and in ena_shim.cc. The header is included from C (ena_com.c) and from C++.
  *
- * Nothing of ena_com runs in interrupt context: the MSI-X handler only wakes
- * the control path thread (ena.cc). Locks and wait events may therefore block.
+ * Nothing of ena_com that locks or waits runs in interrupt context: the control
+ * path's MSI-X handler only wakes its thread, a queue pair's only writes the
+ * unmask register (ena.cc). Locks and wait events may therefore block.
  */
 
 #ifndef ENA_SHIM_H_
