@@ -348,13 +348,11 @@ int ena_device_init(struct ena_adapter *adapter,
     return rc;
   }
 
-  /* The PCIe configuration space revision id indicate if mmio reg
-   * read is disabled.
+  /* The PCI revision id tells whether the device can read its registers
+   * directly or only with the readless mechanism, as in the Linux driver.
    */
-  const u32 class_id = (u32(pdev->get_base_class_code()) << 16) |
-                       (u32(pdev->get_sub_class_code()) << 8) |
-                       pdev->get_programming_interface();
-  readless_supported = !(class_id & ena_mmio_disable_reg_read);
+  readless_supported =
+      !(pdev->get_revision_id() & ena_mmio_disable_reg_read);
   ena_com_set_mmio_read_mode(ena_dev, readless_supported);
 
   /* reset device */
