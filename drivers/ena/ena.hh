@@ -16,6 +16,7 @@
 #include "drivers/pci-device.hh"
 
 #include "base/ena_com.h"
+#include "ena_admin.hh"
 #include "ena_aenq.hh"
 #include "ena_dma.hh"
 #include "ena_wr.hh"
@@ -44,6 +45,7 @@ struct ena_adapter {
 
   pci::device *pci_dev;
 
+  ena::admin_queue admin;
   ena::aenq aenq;
 
   // What the device was told about the host. It stays allocated while the

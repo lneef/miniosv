@@ -19,7 +19,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include <osv/mutex.h>
@@ -43,15 +42,11 @@ typedef void *ena_mem_handle_t;
 
 #define ENA_ADMIN_OS_DPDK 3
 
-#define SZ_4K (4096U)
 #define ENA_CACHE_LINE_SIZE 64
 #define ENA_CDESC_RING_SIZE_ALIGNMENT (1 << 12)
 
 #define __iomem
 
-#ifndef likely
-#define likely(x) __builtin_expect(!!(x), 1)
-#endif
 #ifndef unlikely
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #endif
@@ -74,17 +69,11 @@ typedef void *ena_mem_handle_t;
 #define lower_32_bits(x) ((u32)(x))
 #define upper_32_bits(x) ((u32)((u64)(x) >> 32))
 
-#define MAX_ERRNO 4095
-#define IS_ERR(x) ((unsigned long)(x) >= (unsigned long)-MAX_ERRNO)
-#define ERR_PTR(error) ((void *)(long)(error))
-#define PTR_ERR(ptr) ((long)(ptr))
-
 /* Logging. The messages of ena_com end in a newline, the kernel's logger adds
  * its own, so ena_shim_log() drops the trailing one.
  */
 enum ena_shim_log_level {
   ENA_SHIM_LOG_INFO,
-  ENA_SHIM_LOG_WARN,
   ENA_SHIM_LOG_ERR,
 };
 
@@ -93,8 +82,6 @@ void ena_shim_log(enum ena_shim_log_level level, const char *fmt, ...);
 #define ena_trc_dbg(dev, format, ...) ENA_TOUCH(dev)
 #define ena_trc_info(dev, format, ...)                                         \
   (ENA_TOUCH(dev), ena_shim_log(ENA_SHIM_LOG_INFO, format, ##__VA_ARGS__))
-#define ena_trc_warn(dev, format, ...)                                         \
-  (ENA_TOUCH(dev), ena_shim_log(ENA_SHIM_LOG_WARN, format, ##__VA_ARGS__))
 #define ena_trc_err(dev, format, ...)                                          \
   (ENA_TOUCH(dev), ena_shim_log(ENA_SHIM_LOG_ERR, format, ##__VA_ARGS__))
 
@@ -147,15 +134,6 @@ void ena_shim_free_coherent(void *virt);
   (ENA_TOUCH(dmadev), ENA_TOUCH(size), ENA_TOUCH(virt), ENA_TOUCH(phys),       \
    ena_shim_free_coherent(handle))
 
-#define ENA_MEM_ALLOC(dmadev, size) (ENA_TOUCH(dmadev), calloc(1, (size)))
-#define ENA_MEM_ALLOC_NODE(dmadev, size, virt, node)                           \
-  do {                                                                         \
-    ENA_TOUCH(node);                                                           \
-    (virt) = ENA_MEM_ALLOC(dmadev, size);                                      \
-  } while (0)
-#define ENA_MEM_FREE(dmadev, ptr, size)                                        \
-  (ENA_TOUCH(dmadev), ENA_TOUCH(size), free(ptr))
-
 /* Device registers. The kernel's mmio accessors are C++ only. The barrier
  * keeps the compiler from moving stores to queue memory behind a doorbell.
  */
@@ -171,30 +149,9 @@ static inline u32 ena_shim_read32(const volatile void *reg) {
 #define ENA_REG_WRITE32(bus, value, reg)                                       \
   (ENA_TOUCH(bus), ena_shim_write32((value), (reg)))
 #define ENA_REG_READ32(bus, reg) (ENA_TOUCH(bus), ena_shim_read32(reg))
-#define ENA_DB_SYNC(handle) ENA_TOUCH(handle)
-
-/* The base driver is C, so it reaches the barriers of processor.hh through
- * ena_shim.cc.
- */
-void ena_shim_load_barrier(void);
-
-#define dma_rmb() ena_shim_load_barrier()
 
 #define READ_ONCE(var) (*((volatile __typeof__(var) *)(&(var))))
-#define READ_ONCE8(var) READ_ONCE(var)
 #define READ_ONCE16(var) READ_ONCE(var)
-
-typedef struct ena_atomic32 {
-  int32_t value;
-} ena_atomic32_t;
-
-#define ATOMIC32_INC(ptr)                                                      \
-  ((void)__atomic_fetch_add(&(ptr)->value, 1, __ATOMIC_SEQ_CST))
-#define ATOMIC32_DEC(ptr)                                                      \
-  ((void)__atomic_fetch_sub(&(ptr)->value, 1, __ATOMIC_SEQ_CST))
-#define ATOMIC32_SET(ptr, val)                                                 \
-  __atomic_store_n(&(ptr)->value, (val), __ATOMIC_SEQ_CST)
-#define ATOMIC32_READ(ptr) __atomic_load_n(&(ptr)->value, __ATOMIC_SEQ_CST)
 
 #ifdef __cplusplus
 }

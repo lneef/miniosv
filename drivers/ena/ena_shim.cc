@@ -24,8 +24,6 @@ constexpr logger_severity severity(ena_shim_log_level level) {
   switch (level) {
   case ENA_SHIM_LOG_INFO:
     return logger_info;
-  case ENA_SHIM_LOG_WARN:
-    return logger_warn;
   case ENA_SHIM_LOG_ERR:
     break;
   }
@@ -65,8 +63,6 @@ void ena_shim_udelay(u64 us) {
   while (ena_shim_uptime_us() < end)
     processor::spin_hint();
 }
-
-void ena_shim_load_barrier() { processor::load_barrier(); }
 
 void *ena_shim_alloc_coherent(size_t size, size_t alignment, dma_addr_t *phys) {
   void *virt = memory::alloc_phys_contiguous_aligned(

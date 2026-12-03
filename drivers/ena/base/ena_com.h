@@ -4,16 +4,13 @@
  */
 
 /* The device struct of the base driver, its registers and the reset. The admin
- * queue is in ena_admin.h, which this header includes. The event queue is C++
- * (../ena_aenq.hh).
+ * queue and the event queue are C++ (../ena_admin.hh, ../ena_aenq.hh).
  */
 
 #ifndef ENA_COM
 #define ENA_COM
 
 #include "ena_plat.h"
-
-#include "ena_admin.h"
 
 #define ENA_MAX_PHYS_ADDR_SIZE_BITS 48
 
@@ -47,13 +44,14 @@ struct ena_com_mmio_read {
 
 /* Each ena_dev is a PCI function. */
 struct ena_com_dev {
-  struct ena_com_admin_queue admin_queue;
   u8 __iomem *reg_bar;
   void *dmadev;
   void *bus;
 
   u32 ena_min_poll_delay_us;
-  /* How long an admin command may take, set by ena_com_dev_reset. */
+  /* How long an admin command may take, set by ena_com_dev_reset and read by
+   * the admin queue when it is set up.
+   */
   u32 admin_timeout_us;
 
   struct ena_com_mmio_read mmio_read;
