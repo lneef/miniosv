@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <iterator>
@@ -56,11 +55,54 @@ int admin_exec(struct ena_com_dev *ena_dev, Cmd &cmd, Resp &resp) {
       sizeof(resp));
 }
 
+/* Runs a GET_FEATURE or SET_FEATURE command. With `len` the device reads or
+ * writes the feature's data at `addr` while it executes the command.
+ */
+template <class Cmd, class Resp>
+int feature_exec(struct ena_com_dev *ena_dev, enum ena_admin_aq_opcode opcode,
+                 enum ena_admin_aq_feature_id feature_id, Cmd &cmd, Resp &resp,
+                 dma_addr_t addr = 0, u32 len = 0) {
+  if (!(ena_dev->supported_features & BIT(feature_id)))
+    return ENA_COM_UNSUPPORTED;
+
+  cmd.aq_common_descriptor.opcode = opcode;
+  cmd.feat_common.feature_id = feature_id;
+  if (len) {
+    cmd.aq_common_descriptor.flags =
+        ENA_ADMIN_AQ_COMMON_DESC_CTRL_DATA_INDIRECT_MASK;
+    cmd.control_buffer.length = len;
+
+    int rc = ena_com_mem_addr_set(ena_dev, &cmd.control_buffer.address, addr);
+    if (rc)
+      return rc;
+  }
+
+  return admin_exec(ena_dev, cmd, resp);
+}
+
+/* Zeroed memory for the data of one admin command. `virt` is NULL if the
+ * allocation failed.
+ */
+template <class T> struct ctrl_buf {
+  explicit ctrl_buf(size_t count = 1)
+      : bytes(count * sizeof(T)),
+        virt(static_cast<T *>(
+            ena_shim_alloc_coherent(bytes, ENA_CACHE_LINE_SIZE, &phys))) {}
+  ~ctrl_buf() { ena_shim_free_coherent(virt); }
+
+  ctrl_buf(const ctrl_buf &) = delete;
+  ctrl_buf &operator=(const ctrl_buf &) = delete;
+
+  u32 bytes;
+  dma_addr_t phys;
+  T *virt;
+};
+
 /* Microsoft RSS verification key. The ENA HW interprets the key in reverse
  * byte order.
  */
 constexpr auto ena_rss_key = [] {
-  std::array<u8, ENA_HASH_KEY_SIZE> key = {
+  std::array<u8, sizeof(ena_admin_feature_rss_flow_hash_control::key)> key = {
       0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67,
       0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0, 0xd0, 0xca, 0x2b, 0xcb,
       0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30,
@@ -70,6 +112,37 @@ constexpr auto ena_rss_key = [] {
   std::ranges::reverse(key);
   return key;
 }();
+
+/* What the RSS hash is computed over: addresses and ports for TCP and UDP,
+ * addresses for other IP traffic.
+ */
+struct rss_hash_input {
+  enum ena_admin_flow_hash_proto proto;
+  u16 fields;
+};
+
+constexpr auto rss_hash_inputs = [] {
+  constexpr u16 l2 = ENA_ADMIN_RSS_L2_DA | ENA_ADMIN_RSS_L2_SA;
+  constexpr u16 l3 = ENA_ADMIN_RSS_L3_SA | ENA_ADMIN_RSS_L3_DA;
+  constexpr u16 l4 = l3 | ENA_ADMIN_RSS_L4_DP | ENA_ADMIN_RSS_L4_SP;
+
+  return std::to_array<rss_hash_input>({
+      {ENA_ADMIN_RSS_TCP4, l4},
+      {ENA_ADMIN_RSS_UDP4, l4},
+      {ENA_ADMIN_RSS_TCP6, l4},
+      {ENA_ADMIN_RSS_UDP6, l4},
+      {ENA_ADMIN_RSS_IP4, l3},
+      {ENA_ADMIN_RSS_IP6, l3},
+      {ENA_ADMIN_RSS_IP4_FRAG, l3},
+      {ENA_ADMIN_RSS_NOT_IP, l2},
+  });
+}();
+
+/* The entries of the indirection table are 16-bit queue ids. */
+constexpr u16 max_rss_table_log_size = 16;
+
+/* ena_admin_feature_rss_ind_table::inline_index when the whole table is set. */
+constexpr u32 rss_no_inline_entry = std::numeric_limits<u32>::max();
 
 /******************************************************************************
  ******************************** AENQ Handlers *******************************
@@ -430,32 +503,6 @@ int ena_check_offloads(struct ena_adapter *adapter,
   return 0;
 }
 
-/* Called once by the probe. */
-int ena_rss_hash_set(struct ena_com_dev *ena_dev) {
-  int rc;
-
-  rc = ena_com_fill_hash_function(ena_dev, ENA_ADMIN_TOEPLITZ,
-                                  ena_rss_key.data(), ena_rss_key.size(), 0);
-  if (rc == ENA_COM_UNSUPPORTED) {
-    ena_w("Setting the RSS hash function is not supported. Using the device "
-          "defaults");
-  } else if (rc != 0) {
-    ena_e("Failed to set RSS hash function in the device");
-    return rc;
-  }
-
-  rc = ena_com_set_default_hash_ctrl(ena_dev);
-  if (rc == ENA_COM_UNSUPPORTED) {
-    ena_w(
-        "Setting RSS hash fields is not supported. Using the device defaults");
-  } else if (rc != 0) {
-    ena_e("Failed to set RSS hash fields");
-    return rc;
-  }
-
-  return 0;
-}
-
 /* The receive buffers must hold any packet, so the largest one is fixed here
  * once.
  */
@@ -560,27 +607,15 @@ int ena_dev_init(struct ena_adapter *adapter) {
   memcpy(adapter->mac_addr, get_feat_ctx.dev_attr.mac_addr,
          sizeof(adapter->mac_addr));
 
-  rc = ena_com_rss_init(ena_dev);
-  if (unlikely(rc != 0)) {
-    ena_e("Failed to initialize RSS in ENA device");
-    goto err_device_destroy;
-  }
-
-  rc = ena_rss_hash_set(ena_dev);
-  if (unlikely(rc != 0))
-    goto err_rss_destroy;
-
   rc = ena_enable_msix(adapter);
   if (unlikely(rc < 0)) {
     ena_e("Failed to enable MSI-X");
-    goto err_rss_destroy;
+    goto err_device_destroy;
   }
   ena_com_admin_aenq_enable(ena_dev);
 
   return 0;
 
-err_rss_destroy:
-  ena_com_rss_destroy(ena_dev);
 err_device_destroy:
   ena_com_delete_host_info(ena_dev);
   ena_com_admin_destroy(ena_dev);
@@ -626,7 +661,6 @@ void ena_remove(struct ena_adapter *adapter) {
   ena_com_wait_for_abort_completion(ena_dev);
   adapter->intr.reset();
 
-  ena_com_rss_destroy(ena_dev);
   ena_com_delete_host_info(ena_dev);
   ena_com_admin_destroy(ena_dev);
   ena_com_mmio_reg_read_request_destroy(ena_dev);
@@ -637,11 +671,6 @@ void ena_remove(struct ena_adapter *adapter) {
 }
 
 } // namespace
-
-void ena_rss_key_fill(void *key, size_t size) {
-  assert(size <= ena_rss_key.size());
-  memcpy(key, ena_rss_key.data(), size);
-}
 
 /*********************************************************************
  *  The kernel's driver interface
@@ -1010,6 +1039,109 @@ void destroy_qp(ena_adapter *adapter, qp &q) {
   }
 }
 
+/* Selects Toeplitz with ena_rss_key and init value 0. */
+static int rss_set_hash_function(ena_com_dev *dev) {
+  struct ena_admin_get_feat_cmd get_cmd = {};
+  struct ena_admin_get_feat_resp get_resp;
+  struct ena_admin_set_feat_cmd cmd = {};
+  struct ena_admin_set_feat_resp resp;
+  int rc;
+
+  rc = feature_exec(dev, ENA_ADMIN_GET_FEATURE, ENA_ADMIN_RSS_HASH_FUNCTION,
+                    get_cmd, get_resp);
+  if (rc)
+    return rc;
+  if (!(get_resp.u.flow_hash_func.supported_func & BIT(ENA_ADMIN_TOEPLITZ)))
+    return ENA_COM_UNSUPPORTED;
+
+  ctrl_buf<ena_admin_feature_rss_flow_hash_control> key;
+  if (!key.virt)
+    return ENA_COM_NO_MEM;
+
+  /* The device stores the key as an array of 32-bit parts. */
+  key.virt->key_parts = std::size(key.virt->key);
+  memcpy(key.virt->key, ena_rss_key.data(), ena_rss_key.size());
+
+  cmd.u.flow_hash_func.selected_func = BIT(ENA_ADMIN_TOEPLITZ);
+
+  return feature_exec(dev, ENA_ADMIN_SET_FEATURE, ENA_ADMIN_RSS_HASH_FUNCTION,
+                      cmd, resp, key.phys, key.bytes);
+}
+
+/* Selects rss_hash_inputs. The protocols it does not name keep the device's
+ * selection.
+ */
+static int rss_set_hash_fields(ena_com_dev *dev) {
+  struct ena_admin_get_feat_cmd get_cmd = {};
+  struct ena_admin_get_feat_resp get_resp;
+  struct ena_admin_set_feat_cmd cmd = {};
+  struct ena_admin_set_feat_resp resp;
+  int rc;
+
+  ctrl_buf<ena_admin_feature_rss_hash_control> ctrl;
+  if (!ctrl.virt)
+    return ENA_COM_NO_MEM;
+
+  rc = feature_exec(dev, ENA_ADMIN_GET_FEATURE, ENA_ADMIN_RSS_HASH_INPUT,
+                    get_cmd, get_resp, ctrl.phys, ctrl.bytes);
+  if (rc)
+    return rc;
+
+  for (const auto &[proto, fields] : rss_hash_inputs) {
+    const u16 supported = ctrl.virt->supported_fields[proto].fields;
+
+    if ((supported & fields) != fields) {
+      ena_w("RSS hash fields 0x%x of protocol %d are not supported (0x%x)",
+            fields, proto, supported);
+      return ENA_COM_UNSUPPORTED;
+    }
+    ctrl.virt->selected_fields[proto].fields = fields;
+  }
+
+  cmd.u.flow_hash_input.enabled_input_sort =
+      ENA_ADMIN_FEATURE_RSS_FLOW_HASH_INPUT_L3_SORT_MASK |
+      ENA_ADMIN_FEATURE_RSS_FLOW_HASH_INPUT_L4_SORT_MASK;
+
+  return feature_exec(dev, ENA_ADMIN_SET_FEATURE, ENA_ADMIN_RSS_HASH_INPUT,
+                      cmd, resp, ctrl.phys, ctrl.bytes);
+}
+
+/* Fills the device's indirection table round-robin over the Rx queues. */
+static int rss_set_table(ena_com_dev *dev,
+                         std::span<const rx_queue *const> rx_queues) {
+  struct ena_admin_get_feat_cmd get_cmd = {};
+  struct ena_admin_get_feat_resp get_resp;
+  struct ena_admin_set_feat_cmd cmd = {};
+  struct ena_admin_set_feat_resp resp;
+  int rc;
+
+  rc = feature_exec(dev, ENA_ADMIN_GET_FEATURE,
+                    ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG, get_cmd, get_resp);
+  if (rc)
+    return rc;
+
+  const u16 log_size = get_resp.u.ind_table.max_size;
+  if (log_size > max_rss_table_log_size) {
+    ena_e("Indirection table size is too large: log size %u", log_size);
+    return ENA_COM_INVAL;
+  }
+
+  const size_t entries = size_t{1} << log_size;
+  ctrl_buf<ena_admin_rss_ind_table_entry> table(entries);
+  if (!table.virt)
+    return ENA_COM_NO_MEM;
+
+  for (size_t i = 0; i < entries; i++)
+    table.virt[i].cq_idx = rx_queues[i % rx_queues.size()]->idx;
+
+  cmd.u.ind_table.size = log_size;
+  cmd.u.ind_table.inline_index = rss_no_inline_entry;
+
+  return feature_exec(dev, ENA_ADMIN_SET_FEATURE,
+                      ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG, cmd, resp,
+                      table.phys, table.bytes);
+}
+
 int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues) {
   ena_com_dev *dev = &adapter->ena_dev;
   int rc;
@@ -1017,18 +1149,27 @@ int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues) {
   if (rx_queues.empty())
     return ENA_COM_INVAL;
 
-  for (unsigned int i = 0; i < 1u << dev->rss.tbl_log_size; i++) {
-    rc = ena_com_indirect_table_fill_entry(
-        dev, i, rx_queues[i % rx_queues.size()]->idx);
-    if (unlikely(rc != 0)) {
-      ena_e("Failed to fill indirection table entry %u", i);
-      return rc;
-    }
+  rc = rss_set_hash_function(dev);
+  if (rc == ENA_COM_UNSUPPORTED) {
+    ena_w("Setting the RSS hash function is not supported. Using the device "
+          "defaults");
+  } else if (rc != 0) {
+    ena_e("Failed to set RSS hash function in the device, rc: %d", rc);
+    return rc;
   }
 
-  rc = ena_com_indirect_table_set(dev);
-  if (unlikely(rc != 0))
-    ena_e("Failed to set indirection table in the device");
+  rc = rss_set_hash_fields(dev);
+  if (rc == ENA_COM_UNSUPPORTED) {
+    ena_w(
+        "Setting RSS hash fields is not supported. Using the device defaults");
+  } else if (rc != 0) {
+    ena_e("Failed to set RSS hash fields, rc: %d", rc);
+    return rc;
+  }
+
+  rc = rss_set_table(dev, rx_queues);
+  if (rc != 0)
+    ena_e("Failed to set indirection table in the device, rc: %d", rc);
 
   return rc;
 }

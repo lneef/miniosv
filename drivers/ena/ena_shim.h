@@ -208,11 +208,6 @@ typedef struct ena_atomic32 {
   __atomic_store_n(&(ptr)->value, (val), __ATOMIC_SEQ_CST)
 #define ATOMIC32_READ(ptr) __atomic_load_n(&(ptr)->value, __ATOMIC_SEQ_CST)
 
-/* The RSS key ena_com installs when it allocates the key (ena.cc). */
-void ena_rss_key_fill(void *key, size_t size);
-
-#define ENA_RSS_FILL_KEY(key, size) ena_rss_key_fill(key, size)
-
 #ifdef __cplusplus
 }
 #endif

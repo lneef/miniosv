@@ -164,7 +164,9 @@ int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q);
 // Blocks until a running interrupt handler of the pair has returned.
 void destroy_qp(ena_adapter *adapter, qp &q);
 
-// Spreads over the given Rx queues of created pairs, round-robin.
+// Selects the hash function, key and fields, then spreads over the given Rx
+// queues of created pairs, round-robin. Without it the device's defaults
+// apply.
 int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues);
 
 // Read through the admin queue.

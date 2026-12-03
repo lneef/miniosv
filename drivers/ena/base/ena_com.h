@@ -27,8 +27,6 @@
 #define ENA_RESET_REASON_MSB_OFFSET 4
 #define ENA_RESET_REASON_MSB_MASK 0xf0
 
-#define ENA_HASH_KEY_SIZE 40
-
 #define ENA_FEATURE_MAX_QUEUE_EXT_VER 1
 
 struct ena_com_admin_cq {
@@ -98,26 +96,6 @@ struct ena_com_mmio_read {
   ena_spinlock_t lock;
 };
 
-struct ena_rss {
-  /* Indirect table */
-  struct ena_admin_rss_ind_table_entry *rss_ind_tbl;
-  dma_addr_t rss_ind_tbl_dma_addr;
-  ena_mem_handle_t rss_ind_tbl_mem_handle;
-  u16 tbl_log_size;
-
-  /* Hash key */
-  enum ena_admin_hash_functions hash_func;
-  struct ena_admin_feature_rss_flow_hash_control *hash_key;
-  dma_addr_t hash_key_dma_addr;
-  ena_mem_handle_t hash_key_mem_handle;
-  u32 hash_init_val;
-
-  /* Flow Control */
-  struct ena_admin_feature_rss_hash_control *hash_ctrl;
-  dma_addr_t hash_ctrl_dma_addr;
-  ena_mem_handle_t hash_ctrl_mem_handle;
-};
-
 struct ena_host_attribute {
   /* Host information */
   struct ena_admin_host_info *host_info;
@@ -137,7 +115,6 @@ struct ena_com_dev {
 
   struct ena_com_mmio_read mmio_read;
 
-  struct ena_rss rss;
   u32 supported_features;
   u32 capabilities;
   u32 dma_addr_bits;
@@ -333,119 +310,6 @@ int ena_com_get_dev_basic_stats(struct ena_com_dev *ena_dev,
  * @return: 0 on Success and negative value otherwise.
  */
 int ena_com_set_dev_mtu(struct ena_com_dev *ena_dev, u32 mtu);
-
-/* ena_com_rss_init - Init RSS
- * @ena_dev: ENA communication layer struct
- * @log_size: indirection log size
- *
- * Allocate RSS/RFS resources.
- * The caller then can configure rss using ena_com_set_hash_function,
- * ena_com_set_hash_ctrl and ena_com_indirect_table_set.
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_rss_init(struct ena_com_dev *ena_dev);
-
-/* ena_com_rss_destroy - Destroy rss
- * @ena_dev: ENA communication layer struct
- *
- * Free all the RSS/RFS resources.
- */
-void ena_com_rss_destroy(struct ena_com_dev *ena_dev);
-
-/* ena_com_fill_hash_function - Fill RSS hash function
- * @ena_dev: ENA communication layer struct
- * @func: The hash function (Toeplitz or crc)
- * @key: Hash key (for toeplitz hash)
- * @key_len: key length (max length 10 DW)
- * @init_val: initial value for the hash function
- *
- * Fill the ena_dev resources with the desire hash function, hash key, key_len
- * and key initial value (if needed by the hash function).
- * To flush the key into the device the caller should call
- * ena_com_set_hash_function.
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_fill_hash_function(struct ena_com_dev *ena_dev,
-                               enum ena_admin_hash_functions func,
-                               const u8 *key, u16 key_len, u32 init_val);
-
-/* ena_com_set_hash_function - Flush the hash function and it dependencies to
- * the device.
- * @ena_dev: ENA communication layer struct
- *
- * Flush the hash function and it dependencies (key, key length and
- * initial value) if needed.
- *
- * @note: Prior to this method the caller should call ena_com_fill_hash_function
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_set_hash_function(struct ena_com_dev *ena_dev);
-
-/* ena_com_set_hash_ctrl - Flush the hash control resources to the device.
- * @ena_dev: ENA communication layer struct
- *
- * Flush the hash control (the ethernet fields that take part of the hash)
- *
- * @note: Prior to this method the caller should call ena_com_fill_hash_ctrl.
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_set_hash_ctrl(struct ena_com_dev *ena_dev);
-
-/* ena_com_get_hash_ctrl - Retrieve the hash control from the device.
- * @ena_dev: ENA communication layer struct
- * @proto: The protocol to retrieve.
- * @fields: bit mask of ena_admin_flow_hash_fields.
- *
- * Retrieve the hash control from the device.
- *
- * @note: If the caller called ena_com_fill_hash_ctrl but didn't flush
- * it to the device, the new configuration will be lost.
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_get_hash_ctrl(struct ena_com_dev *ena_dev,
-                          enum ena_admin_flow_hash_proto proto, u16 *fields);
-
-/* ena_com_set_default_hash_ctrl - Set the hash control to a default
- * configuration.
- * @ena_dev: ENA communication layer struct
- *
- * Fill the ena_dev resources with the default hash control configuration.
- * To flush the hash control to the device, the caller should call
- * ena_com_set_hash_ctrl.
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_set_default_hash_ctrl(struct ena_com_dev *ena_dev);
-
-/* ena_com_indirect_table_fill_entry - Fill a single entry in the RSS
- * indirection table
- * @ena_dev: ENA communication layer struct.
- * @entry_idx - indirection table entry.
- * @entry_value - device index of the Rx submission queue to redirect to
- *
- * Fill a single entry of the RSS indirection table in the ena_dev resources.
- * To flush the indirection table to the device, the called should call
- * ena_com_indirect_table_set.
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_indirect_table_fill_entry(struct ena_com_dev *ena_dev,
-                                      u16 entry_idx, u16 entry_value);
-
-/* ena_com_indirect_table_set - Flush the indirection table to the device.
- * @ena_dev: ENA communication layer struct
- *
- * Flush the indirection hash control to the device.
- * Prior to this method the caller should call ena_com_indirect_table_fill_entry
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_indirect_table_set(struct ena_com_dev *ena_dev);
 
 /* ena_com_allocate_host_info - Allocate host info resources.
  * @ena_dev: ENA communication layer struct
