@@ -44,7 +44,23 @@ constexpr u32 msix_entry_none = std::numeric_limits<u32>::max();
 /* apic_driver::compose_msix() takes the destination as u8. */
 constexpr u32 max_msix_apic_id = std::numeric_limits<u8>::max();
 
+/* The layout of ENA_ADMIN_MAX_QUEUES_EXT this driver reads. */
+constexpr u8 max_queue_ext_version = 1;
+
+/* The device reads the host info as one page. */
+constexpr size_t host_info_size = 4096;
+
 constinit std::array<ena_adapter *, 32> ena_adapters{};
+
+/* What the probe reads from the device. */
+struct ena_dev_features {
+  struct ena_admin_queue_feature_desc max_queues;
+  struct ena_admin_queue_ext_feature_desc max_queue_ext;
+  struct ena_admin_device_attr_feature_desc dev_attr;
+  struct ena_admin_feature_aenq_desc aenq;
+  struct ena_admin_feature_offload_desc offload;
+  struct ena_admin_feature_llq_desc llq;
+};
 
 /* Runs an admin command and waits for its completion. */
 template <class Cmd, class Resp>
@@ -56,13 +72,15 @@ int admin_exec(struct ena_com_dev *ena_dev, Cmd &cmd, Resp &resp) {
 }
 
 /* Runs a GET_FEATURE or SET_FEATURE command. With `len` the device reads or
- * writes the feature's data at `addr` while it executes the command.
+ * writes the feature's data at `addr` while it executes the command. The
+ * device attributes are what tells which other features there are.
  */
 template <class Cmd, class Resp>
 int feature_exec(struct ena_com_dev *ena_dev, enum ena_admin_aq_opcode opcode,
                  enum ena_admin_aq_feature_id feature_id, Cmd &cmd, Resp &resp,
                  dma_addr_t addr = 0, u32 len = 0) {
-  if (!(ena_dev->supported_features & BIT(feature_id)))
+  if (feature_id != ENA_ADMIN_DEVICE_ATTRIBUTES &&
+      !(ena_dev->supported_features & BIT(feature_id)))
     return ENA_COM_UNSUPPORTED;
 
   cmd.aq_common_descriptor.opcode = opcode;
@@ -78,6 +96,16 @@ int feature_exec(struct ena_com_dev *ena_dev, enum ena_admin_aq_opcode opcode,
   }
 
   return admin_exec(ena_dev, cmd, resp);
+}
+
+/* Reads a feature in the given version of its layout. */
+int get_feature(struct ena_com_dev *ena_dev,
+                enum ena_admin_aq_feature_id feature_id,
+                struct ena_admin_get_feat_resp &resp, u8 version = 0) {
+  struct ena_admin_get_feat_cmd cmd = {};
+
+  cmd.feat_common.feature_version = version;
+  return feature_exec(ena_dev, ENA_ADMIN_GET_FEATURE, feature_id, cmd, resp);
 }
 
 /* Zeroed memory for the data of one admin command. `virt` is NULL if the
@@ -171,19 +199,23 @@ void ena_handle_aenq_event(struct ena_adapter *adapter,
   }
 }
 
-void ena_config_host_info(struct ena_com_dev *ena_dev) {
-  struct ena_admin_host_info *host_info;
+void ena_config_host_info(struct ena_adapter *adapter) {
+  struct ena_com_dev *ena_dev = &adapter->ena_dev;
+  struct ena_admin_set_feat_cmd cmd = {};
+  struct ena_admin_set_feat_resp resp;
   int rc;
 
-  /* Allocate only the host info */
-  rc = ena_com_allocate_host_info(ena_dev);
-  if (rc) {
+  adapter->host_info = ena::dma_buf(host_info_size);
+  if (!adapter->host_info) {
     ena_e("Cannot allocate host info");
     return;
   }
 
-  host_info = ena_dev->host_attr.host_info;
+  auto *host_info = adapter->host_info.as<ena_admin_host_info>();
 
+  host_info->ena_spec_version =
+      (ENA_COMMON_SPEC_VERSION_MAJOR << ENA_REGS_VERSION_MAJOR_VERSION_SHIFT) |
+      ENA_COMMON_SPEC_VERSION_MINOR;
   host_info->os_type = ENA_ADMIN_OS_DPDK;
   strlcpy((char *)host_info->kernel_ver_str, ena_host_version,
           sizeof(host_info->kernel_ver_str));
@@ -199,19 +231,86 @@ void ena_config_host_info(struct ena_com_dev *ena_dev) {
       ENA_ADMIN_HOST_INFO_RX_OFFSET_MASK |
       ENA_ADMIN_HOST_INFO_RSS_CONFIGURABLE_FUNCTION_KEY_MASK;
 
-  rc = ena_com_set_host_attributes(ena_dev);
+  /* This runs before the device's features are read, so the command is not
+   * checked against them.
+   */
+  cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
+  cmd.feat_common.feature_id = ENA_ADMIN_HOST_ATTR_CONFIG;
+
+  rc = ena_com_mem_addr_set(ena_dev, &cmd.u.host_attr.os_info_ba,
+                            adapter->host_info.phys());
+  if (!rc)
+    rc = admin_exec(ena_dev, cmd, resp);
   if (rc) {
     if (rc == ENA_COM_UNSUPPORTED)
       ena_w("Cannot set host attributes");
     else
       ena_e("Cannot set host attributes");
 
-    ena_com_delete_host_info(ena_dev);
+    adapter->host_info.reset();
   }
 }
 
+/* Reads the device's attributes, which also tell the features it supports,
+ * and the features the probe needs.
+ */
+int ena_get_dev_features(struct ena_com_dev *ena_dev,
+                         struct ena_dev_features *feat) {
+  struct ena_admin_get_feat_resp resp;
+  int rc;
+
+  rc = get_feature(ena_dev, ENA_ADMIN_DEVICE_ATTRIBUTES, resp);
+  if (rc)
+    return rc;
+
+  feat->dev_attr = resp.u.dev_attr;
+  ena_dev->supported_features = resp.u.dev_attr.supported_features;
+  ena_dev->capabilities = resp.u.dev_attr.capabilities;
+
+  if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
+    rc = get_feature(ena_dev, ENA_ADMIN_MAX_QUEUES_EXT, resp,
+                     max_queue_ext_version);
+    if (rc)
+      return rc;
+
+    if (resp.u.max_queue_ext.version != max_queue_ext_version)
+      return ENA_COM_INVAL;
+
+    feat->max_queue_ext = resp.u.max_queue_ext;
+  } else {
+    rc = get_feature(ena_dev, ENA_ADMIN_MAX_QUEUES_NUM, resp);
+    if (rc)
+      return rc;
+
+    feat->max_queues = resp.u.max_queue;
+  }
+
+  rc = get_feature(ena_dev, ENA_ADMIN_AENQ_CONFIG, resp);
+  if (rc)
+    return rc;
+
+  feat->aenq = resp.u.aenq;
+
+  rc = get_feature(ena_dev, ENA_ADMIN_STATELESS_OFFLOAD_CONFIG, resp);
+  if (rc)
+    return rc;
+
+  feat->offload = resp.u.offload;
+
+  rc = get_feature(ena_dev, ENA_ADMIN_LLQ, resp,
+                   ENA_ADMIN_LLQ_FEATURE_VERSION_1);
+  if (!rc)
+    feat->llq = resp.u.llq;
+  else if (rc == ENA_COM_UNSUPPORTED)
+    feat->llq = {};
+  else
+    return rc;
+
+  return 0;
+}
+
 int ena_calc_io_queue_size(struct ena_adapter *adapter,
-                           struct ena_com_dev_get_features_ctx *get_feat_ctx) {
+                           struct ena_dev_features *get_feat_ctx) {
   struct ena_admin_feature_llq_desc *dev = &get_feat_ctx->llq;
   struct ena_com_dev *ena_dev = &adapter->ena_dev;
   u32 max_tx_queue_size;
@@ -281,7 +380,7 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
 }
 
 int ena_device_init(struct ena_adapter *adapter,
-                    struct ena_com_dev_get_features_ctx *get_feat_ctx) {
+                    struct ena_dev_features *get_feat_ctx) {
   struct ena_com_dev *ena_dev = &adapter->ena_dev;
   pci::device *pdev = adapter->pci_dev;
   u32 aenq_groups;
@@ -343,10 +442,10 @@ int ena_device_init(struct ena_adapter *adapter,
    */
   ena_com_set_admin_polling_mode(ena_dev, true);
 
-  ena_config_host_info(ena_dev);
+  ena_config_host_info(adapter);
 
   /* Get Device Attributes and features */
-  rc = ena_com_get_dev_attr_feat(ena_dev, get_feat_ctx);
+  rc = ena_get_dev_features(ena_dev, get_feat_ctx);
   if (rc) {
     ena_e("Cannot get attribute for ENA device, rc: %d", rc);
     goto err_aenq_init;
@@ -361,7 +460,7 @@ int ena_device_init(struct ena_adapter *adapter,
   return 0;
 
 err_aenq_init:
-  ena_com_delete_host_info(ena_dev);
+  adapter->host_info.reset();
   adapter->aenq.destroy();
 
 err_admin_init:
@@ -443,9 +542,8 @@ int ena_config_llq(struct ena_adapter *adapter, void *dev_mem_base,
   return 0;
 }
 
-u32 ena_calc_max_io_queue_num(
-    struct ena_adapter *adapter,
-    struct ena_com_dev_get_features_ctx *get_feat_ctx) {
+u32 ena_calc_max_io_queue_num(struct ena_adapter *adapter,
+                              struct ena_dev_features *get_feat_ctx) {
   struct ena_com_dev *ena_dev = &adapter->ena_dev;
   u32 io_tx_sq_num, io_tx_cq_num, io_rx_num, max_num_io_queues;
 
@@ -505,8 +603,13 @@ int ena_check_offloads(struct ena_adapter *adapter,
  * once.
  */
 void ena_set_max_mtu(struct ena_adapter *adapter) {
-  int rc = ena_com_set_dev_mtu(&adapter->ena_dev, adapter->max_mtu);
+  struct ena_admin_set_feat_cmd cmd = {};
+  struct ena_admin_set_feat_resp resp;
+  int rc;
 
+  cmd.u.mtu.mtu = adapter->max_mtu;
+  rc = feature_exec(&adapter->ena_dev, ENA_ADMIN_SET_FEATURE, ENA_ADMIN_MTU,
+                    cmd, resp);
   if (rc)
     ena_w("Cannot set the MTU to %u, rc: %d", adapter->max_mtu, rc);
   else
@@ -557,7 +660,7 @@ int ena_enable_msix(struct ena_adapter *adapter) {
 int ena_dev_init(struct ena_adapter *adapter) {
   pci::device *pci_dev = adapter->pci_dev;
   struct ena_com_dev *ena_dev = &adapter->ena_dev;
-  struct ena_com_dev_get_features_ctx get_feat_ctx;
+  struct ena_dev_features get_feat_ctx;
   void *regs, *dev_mem_base;
   int rc;
 
@@ -615,7 +718,7 @@ int ena_dev_init(struct ena_adapter *adapter) {
   return 0;
 
 err_device_destroy:
-  ena_com_delete_host_info(ena_dev);
+  adapter->host_info.reset();
   adapter->aenq.destroy();
   ena_com_admin_destroy(ena_dev);
   ena_com_mmio_reg_read_request_destroy(ena_dev);
@@ -660,7 +763,7 @@ void ena_remove(struct ena_adapter *adapter) {
   ena_com_wait_for_abort_completion(ena_dev);
   adapter->intr.reset();
 
-  ena_com_delete_host_info(ena_dev);
+  adapter->host_info.reset();
   adapter->aenq.destroy();
   ena_com_admin_destroy(ena_dev);
   ena_com_mmio_reg_read_request_destroy(ena_dev);
@@ -714,14 +817,12 @@ ena_adapter *device(unsigned index) {
 int aenq_init(ena_adapter *adapter) {
   ena_com_dev *dev = &adapter->ena_dev;
   const u32 groups = adapter->all_aenq_groups;
-  struct ena_admin_get_feat_cmd get_cmd = {};
   struct ena_admin_get_feat_resp get_resp;
   struct ena_admin_set_feat_cmd cmd = {};
   struct ena_admin_set_feat_resp resp;
   int rc;
 
-  rc = feature_exec(dev, ENA_ADMIN_GET_FEATURE, ENA_ADMIN_AENQ_CONFIG, get_cmd,
-                    get_resp);
+  rc = get_feature(dev, ENA_ADMIN_AENQ_CONFIG, get_resp);
   if (!rc && (get_resp.u.aenq.supported_groups & groups) != groups) {
     ena_w("AENQ groups 0x%x are not supported (0x%x)", groups,
           get_resp.u.aenq.supported_groups);
@@ -1197,12 +1298,18 @@ int get_basic_stats(ena_adapter *adapter, basic_stats &stats) {
   constexpr auto merge = [](u32 high, u32 low) {
     return (u64(high) << 32) | low;
   };
-  ena_admin_basic_stats raw{};
+  struct ena_admin_aq_get_stats_cmd cmd = {};
+  struct ena_admin_acq_get_stats_resp resp;
   int rc;
 
-  rc = ena_com_get_dev_basic_stats(&adapter->ena_dev, &raw);
+  cmd.aq_common_descriptor.opcode = ENA_ADMIN_GET_STATS;
+  cmd.type = ENA_ADMIN_GET_STATS_TYPE_BASIC;
+
+  rc = admin_exec(&adapter->ena_dev, cmd, resp);
   if (rc)
     return rc;
+
+  const ena_admin_basic_stats &raw = resp.u.basic_stats;
 
   stats = {
       .rx_pkts = merge(raw.rx_pkts_high, raw.rx_pkts_low),

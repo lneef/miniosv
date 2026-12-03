@@ -15,8 +15,6 @@
 #define ADMIN_SQ_SIZE(depth) ((depth) * sizeof(struct ena_admin_aq_entry))
 #define ADMIN_CQ_SIZE(depth) ((depth) * sizeof(struct ena_admin_acq_entry))
 
-#define ENA_FEATURE_MAX_QUEUE_EXT_VER 1
-
 struct ena_com_dev;
 
 struct ena_com_admin_cq {
@@ -63,22 +61,6 @@ struct ena_com_admin_queue {
   ena_atomic32_t outstanding_cmds;
 };
 
-struct ena_host_attribute {
-  /* Host information */
-  struct ena_admin_host_info *host_info;
-  dma_addr_t host_info_dma_addr;
-  ena_mem_handle_t host_info_dma_handle;
-};
-
-struct ena_com_dev_get_features_ctx {
-  struct ena_admin_queue_feature_desc max_queues;
-  struct ena_admin_queue_ext_feature_desc max_queue_ext;
-  struct ena_admin_device_attr_feature_desc dev_attr;
-  struct ena_admin_feature_aenq_desc aenq;
-  struct ena_admin_feature_offload_desc offload;
-  struct ena_admin_feature_llq_desc llq;
-};
-
 /*****************************************************************************/
 /*****************************************************************************/
 #if defined(__cplusplus)
@@ -89,7 +71,7 @@ extern "C" {
  * @ena_dev: ENA communication layer struct
  *
  * Initialize the admin submission and completion queues. The device has to be
- * reset first (ena_com_dev_reset), which also sets the completion timeout.
+ * reset first (ena_com_dev_reset), which also sets admin_timeout_us.
  *
  * @return - 0 on success, negative value on failure.
  */
@@ -165,55 +147,6 @@ int ena_com_execute_admin_command(struct ena_com_admin_queue *admin_queue,
  */
 int ena_com_mem_addr_set(struct ena_com_dev *ena_dev,
                          struct ena_common_mem_addr *ena_addr, dma_addr_t addr);
-
-/* ena_com_get_dev_attr_feat - Get device features
- * @ena_dev: ENA communication layer struct
- * @get_feat_ctx: returned context that contain the get features.
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_get_dev_attr_feat(
-    struct ena_com_dev *ena_dev,
-    struct ena_com_dev_get_features_ctx *get_feat_ctx);
-
-/* ena_com_get_dev_basic_stats - Get device basic statistics
- * @ena_dev: ENA communication layer struct
- * @stats: stats return value
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_get_dev_basic_stats(struct ena_com_dev *ena_dev,
-                                struct ena_admin_basic_stats *stats);
-
-/* ena_com_set_dev_mtu - Configure the device mtu.
- * @ena_dev: ENA communication layer struct
- * @mtu: mtu value
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_set_dev_mtu(struct ena_com_dev *ena_dev, u32 mtu);
-
-/* ena_com_allocate_host_info - Allocate host info resources.
- * @ena_dev: ENA communication layer struct
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_allocate_host_info(struct ena_com_dev *ena_dev);
-
-/* ena_com_delete_host_info - Free the host info resources.
- * @ena_dev: ENA communication layer struct
- *
- * Free the allocated host info.
- */
-void ena_com_delete_host_info(struct ena_com_dev *ena_dev);
-
-/* ena_com_set_host_attributes - Update the device with the host
- * attributes (debug area and host info) base address.
- * @ena_dev: ENA communication layer struct
- *
- * @return: 0 on Success and negative value otherwise.
- */
-int ena_com_set_host_attributes(struct ena_com_dev *ena_dev);
 
 #if defined(__cplusplus)
 }

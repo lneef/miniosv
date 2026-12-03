@@ -322,9 +322,9 @@ int ena_com_dev_reset(struct ena_com_dev *ena_dev,
                           ENA_REGS_CAPS_ADMIN_CMD_TO_SHIFT);
   if (timeout)
     /* the resolution of timeout reg is 100ms */
-    ena_dev->admin_queue.completion_timeout = timeout * 100000;
+    ena_dev->admin_timeout_us = timeout * 100000;
   else
-    ena_dev->admin_queue.completion_timeout = ADMIN_CMD_TIMEOUT_US;
+    ena_dev->admin_timeout_us = ADMIN_CMD_TIMEOUT_US;
 
   return 0;
 }

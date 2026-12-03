@@ -17,6 +17,7 @@
 
 #include "base/ena_com.h"
 #include "ena_aenq.hh"
+#include "ena_dma.hh"
 #include "ena_wr.hh"
 
 inline constexpr u16 ena_pci_vendor_id = 0x1d0f;
@@ -38,11 +39,16 @@ inline constexpr unsigned ena_ctrl_msix_entry = 0;
 constexpr unsigned ENA_IO_IRQ_IDX(u16 q) { return ena_ctrl_msix_entry + 1 + q; }
 
 struct ena_adapter {
-  ena_com_dev ena_dev;
+  // The base driver relies on its state starting out zeroed.
+  ena_com_dev ena_dev{};
 
   pci::device *pci_dev;
 
   ena::aenq aenq;
+
+  // What the device was told about the host. It stays allocated while the
+  // device is in use.
+  ena::dma_buf host_info;
 
   // The admin interrupt (MSI-X entry 0) stays masked: the events are polled
   // (ena::poll_aenq()). The manager hands out the vectors of the queue pairs.

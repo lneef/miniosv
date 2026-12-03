@@ -25,11 +25,6 @@ struct ena_comp_ctx {
   bool occupied;
 };
 
-struct ena_com_stats_ctx {
-  struct ena_admin_aq_get_stats_cmd get_cmd;
-  struct ena_admin_acq_get_stats_resp get_resp;
-};
-
 int ena_com_mem_addr_set(struct ena_com_dev *ena_dev,
                          struct ena_common_mem_addr *ena_addr,
                          dma_addr_t addr) {
@@ -341,50 +336,6 @@ err:
   return ret;
 }
 
-static bool
-ena_com_check_supported_feature_id(struct ena_com_dev *ena_dev,
-                                   enum ena_admin_aq_feature_id feature_id) {
-  u32 feature_mask = 1 << feature_id;
-
-  /* Device attributes is always supported */
-  if ((feature_id != ENA_ADMIN_DEVICE_ATTRIBUTES) &&
-      !(ena_dev->supported_features & feature_mask))
-    return false;
-
-  return true;
-}
-
-static int ena_com_get_feature(struct ena_com_dev *ena_dev,
-                               struct ena_admin_get_feat_resp *get_resp,
-                               enum ena_admin_aq_feature_id feature_id,
-                               u8 feature_ver) {
-  struct ena_com_admin_queue *admin_queue;
-  struct ena_admin_get_feat_cmd get_cmd;
-  int ret;
-
-  if (!ena_com_check_supported_feature_id(ena_dev, feature_id)) {
-    ena_trc_dbg(ena_dev, "Feature %d isn't supported\n", feature_id);
-    return ENA_COM_UNSUPPORTED;
-  }
-
-  memset(&get_cmd, 0x0, sizeof(get_cmd));
-  admin_queue = &ena_dev->admin_queue;
-
-  get_cmd.aq_common_descriptor.opcode = ENA_ADMIN_GET_FEATURE;
-  get_cmd.feat_common.feature_version = feature_ver;
-  get_cmd.feat_common.feature_id = feature_id;
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&get_cmd, sizeof(get_cmd),
-      (struct ena_admin_acq_entry *)get_resp, sizeof(*get_resp));
-
-  if (unlikely(ret))
-    ena_trc_err(ena_dev, "Failed to submit get_feature command %d error: %d\n",
-                feature_id, ret);
-
-  return ret;
-}
-
 /*****************************************************************************/
 /*******************************      API       ******************************/
 /*****************************************************************************/
@@ -524,6 +475,7 @@ int ena_com_admin_init(struct ena_com_dev *ena_dev) {
   admin_queue->bus = ena_dev->bus;
   admin_queue->q_dmadev = ena_dev->dmadev;
   admin_queue->curr_cmd_id = 0;
+  admin_queue->completion_timeout = ena_dev->admin_timeout_us;
 
   ATOMIC32_SET(&admin_queue->outstanding_cmds, 0);
 
@@ -585,197 +537,6 @@ int ena_com_admin_init(struct ena_com_dev *ena_dev) {
   return 0;
 error:
   ena_com_admin_destroy(ena_dev);
-
-  return ret;
-}
-
-static int ena_get_dev_stats(struct ena_com_dev *ena_dev,
-                             struct ena_com_stats_ctx *ctx,
-                             enum ena_admin_get_stats_type type) {
-  struct ena_admin_acq_get_stats_resp *get_resp = &ctx->get_resp;
-  struct ena_admin_aq_get_stats_cmd *get_cmd = &ctx->get_cmd;
-  struct ena_com_admin_queue *admin_queue;
-  int ret;
-
-  admin_queue = &ena_dev->admin_queue;
-
-  get_cmd->aq_common_descriptor.opcode = ENA_ADMIN_GET_STATS;
-  get_cmd->aq_common_descriptor.flags = 0;
-  get_cmd->type = type;
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)get_cmd, sizeof(*get_cmd),
-      (struct ena_admin_acq_entry *)get_resp, sizeof(*get_resp));
-
-  if (unlikely(ret))
-    ena_trc_err(ena_dev, "Failed to get stats. error: %d\n", ret);
-
-  return ret;
-}
-
-int ena_com_get_dev_attr_feat(
-    struct ena_com_dev *ena_dev,
-    struct ena_com_dev_get_features_ctx *get_feat_ctx) {
-  struct ena_admin_get_feat_resp get_resp;
-  int rc;
-
-  rc = ena_com_get_feature(ena_dev, &get_resp, ENA_ADMIN_DEVICE_ATTRIBUTES, 0);
-  if (rc)
-    return rc;
-
-  memcpy(&get_feat_ctx->dev_attr, &get_resp.u.dev_attr,
-         sizeof(get_resp.u.dev_attr));
-
-  ena_dev->supported_features = get_resp.u.dev_attr.supported_features;
-  ena_dev->capabilities = get_resp.u.dev_attr.capabilities;
-
-  if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
-    rc = ena_com_get_feature(ena_dev, &get_resp, ENA_ADMIN_MAX_QUEUES_EXT,
-                             ENA_FEATURE_MAX_QUEUE_EXT_VER);
-    if (rc)
-      return rc;
-
-    if (get_resp.u.max_queue_ext.version != ENA_FEATURE_MAX_QUEUE_EXT_VER)
-      return ENA_COM_INVAL;
-
-    memcpy(&get_feat_ctx->max_queue_ext, &get_resp.u.max_queue_ext,
-           sizeof(get_resp.u.max_queue_ext));
-  } else {
-    rc = ena_com_get_feature(ena_dev, &get_resp, ENA_ADMIN_MAX_QUEUES_NUM, 0);
-    memcpy(&get_feat_ctx->max_queues, &get_resp.u.max_queue,
-           sizeof(get_resp.u.max_queue));
-
-    if (rc)
-      return rc;
-  }
-
-  rc = ena_com_get_feature(ena_dev, &get_resp, ENA_ADMIN_AENQ_CONFIG, 0);
-  if (rc)
-    return rc;
-
-  memcpy(&get_feat_ctx->aenq, &get_resp.u.aenq, sizeof(get_resp.u.aenq));
-
-  rc = ena_com_get_feature(ena_dev, &get_resp,
-                           ENA_ADMIN_STATELESS_OFFLOAD_CONFIG, 0);
-  if (rc)
-    return rc;
-
-  memcpy(&get_feat_ctx->offload, &get_resp.u.offload,
-         sizeof(get_resp.u.offload));
-
-  rc = ena_com_get_feature(ena_dev, &get_resp, ENA_ADMIN_LLQ,
-                           ENA_ADMIN_LLQ_FEATURE_VERSION_1);
-  if (!rc)
-    memcpy(&get_feat_ctx->llq, &get_resp.u.llq, sizeof(get_resp.u.llq));
-  else if (rc == ENA_COM_UNSUPPORTED)
-    memset(&get_feat_ctx->llq, 0x0, sizeof(get_feat_ctx->llq));
-  else
-    return rc;
-
-  return 0;
-}
-
-int ena_com_get_dev_basic_stats(struct ena_com_dev *ena_dev,
-                                struct ena_admin_basic_stats *stats) {
-  struct ena_com_stats_ctx ctx;
-  int ret;
-
-  memset(&ctx, 0x0, sizeof(ctx));
-  ret = ena_get_dev_stats(ena_dev, &ctx, ENA_ADMIN_GET_STATS_TYPE_BASIC);
-  if (likely(ret == 0))
-    memcpy(stats, &ctx.get_resp.u.basic_stats,
-           sizeof(ctx.get_resp.u.basic_stats));
-
-  return ret;
-}
-
-int ena_com_set_dev_mtu(struct ena_com_dev *ena_dev, u32 mtu) {
-  struct ena_com_admin_queue *admin_queue;
-  struct ena_admin_set_feat_cmd cmd;
-  struct ena_admin_set_feat_resp resp;
-  int ret;
-
-  if (!ena_com_check_supported_feature_id(ena_dev, ENA_ADMIN_MTU)) {
-    ena_trc_dbg(ena_dev, "Feature %d isn't supported\n", ENA_ADMIN_MTU);
-    return ENA_COM_UNSUPPORTED;
-  }
-
-  memset(&cmd, 0x0, sizeof(cmd));
-  admin_queue = &ena_dev->admin_queue;
-
-  cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
-  cmd.aq_common_descriptor.flags = 0;
-  cmd.feat_common.feature_id = ENA_ADMIN_MTU;
-  cmd.u.mtu.mtu = mtu;
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&cmd, sizeof(cmd),
-      (struct ena_admin_acq_entry *)&resp, sizeof(resp));
-
-  if (unlikely(ret))
-    ena_trc_err(ena_dev, "Failed to set mtu %d. error: %d\n", mtu, ret);
-
-  return ret;
-}
-
-int ena_com_allocate_host_info(struct ena_com_dev *ena_dev) {
-  struct ena_host_attribute *host_attr = &ena_dev->host_attr;
-
-  ENA_MEM_ALLOC_COHERENT(ena_dev->dmadev, SZ_4K, host_attr->host_info,
-                         host_attr->host_info_dma_addr,
-                         host_attr->host_info_dma_handle);
-  if (unlikely(!host_attr->host_info))
-    return ENA_COM_NO_MEM;
-
-  host_attr->host_info->ena_spec_version =
-      ((ENA_COMMON_SPEC_VERSION_MAJOR << ENA_REGS_VERSION_MAJOR_VERSION_SHIFT) |
-       (ENA_COMMON_SPEC_VERSION_MINOR));
-
-  return 0;
-}
-
-void ena_com_delete_host_info(struct ena_com_dev *ena_dev) {
-  struct ena_host_attribute *host_attr = &ena_dev->host_attr;
-
-  if (host_attr->host_info) {
-    ENA_MEM_FREE_COHERENT(ena_dev->dmadev, SZ_4K, host_attr->host_info,
-                          host_attr->host_info_dma_addr,
-                          host_attr->host_info_dma_handle);
-    host_attr->host_info = NULL;
-  }
-}
-
-int ena_com_set_host_attributes(struct ena_com_dev *ena_dev) {
-  struct ena_host_attribute *host_attr = &ena_dev->host_attr;
-  struct ena_com_admin_queue *admin_queue;
-  struct ena_admin_set_feat_cmd cmd;
-  struct ena_admin_set_feat_resp resp;
-
-  int ret;
-
-  /* Host attribute config is called before ena_com_get_dev_attr_feat
-   * so ena_com can't check if the feature is supported.
-   */
-
-  memset(&cmd, 0x0, sizeof(cmd));
-  admin_queue = &ena_dev->admin_queue;
-
-  cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
-  cmd.feat_common.feature_id = ENA_ADMIN_HOST_ATTR_CONFIG;
-
-  ret = ena_com_mem_addr_set(ena_dev, &cmd.u.host_attr.os_info_ba,
-                             host_attr->host_info_dma_addr);
-  if (unlikely(ret)) {
-    ena_trc_err(ena_dev, "Memory address set failed\n");
-    return ret;
-  }
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&cmd, sizeof(cmd),
-      (struct ena_admin_acq_entry *)&resp, sizeof(resp));
-
-  if (unlikely(ret))
-    ena_trc_err(ena_dev, "Failed to set host attributes: %d\n", ret);
 
   return ret;
 }

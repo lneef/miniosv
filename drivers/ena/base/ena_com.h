@@ -53,14 +53,14 @@ struct ena_com_dev {
   void *bus;
 
   u32 ena_min_poll_delay_us;
+  /* How long an admin command may take, set by ena_com_dev_reset. */
+  u32 admin_timeout_us;
 
   struct ena_com_mmio_read mmio_read;
 
   u32 supported_features;
   u32 capabilities;
   u32 dma_addr_bits;
-
-  struct ena_host_attribute host_attr;
 };
 
 /*****************************************************************************/
