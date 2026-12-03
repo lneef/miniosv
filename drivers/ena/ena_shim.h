@@ -3,7 +3,7 @@
 /*
  * The platform layer of the ENA base driver (ena_com) on MiniOSv. Whatever
  * ena_com needs and the kernel does not offer in this form is implemented here
- * and in ena_shim.cc. The header is included from C (ena_com.c) and from C++.
+ * and in ena_shim.cc. The header is included from C (base/) and from C++.
  *
  * Nothing of ena_com that locks or waits runs in interrupt context: the control
  * path is polled, a queue pair's MSI-X handler only writes the unmask register
@@ -182,7 +182,7 @@ static inline u32 ena_shim_read32(const volatile void *reg) {
 #define ENA_REG_READ32(bus, reg) (ENA_TOUCH(bus), ena_shim_read32(reg))
 #define ENA_DB_SYNC(handle) ENA_TOUCH(handle)
 
-/* ena_com.c is C, so it reaches the barriers of processor.hh through
+/* The base driver is C, so it reaches the barriers of processor.hh through
  * ena_shim.cc.
  */
 void ena_shim_mb(void);

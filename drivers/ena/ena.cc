@@ -337,10 +337,16 @@ int ena_device_init(struct ena_adapter *adapter,
   }
 
   /* ENA device administration layer init */
-  rc = ena_com_admin_init(ena_dev, &aenq_handlers);
+  rc = ena_com_admin_init(ena_dev);
   if (rc) {
     ena_e("Cannot initialize ENA admin queue");
     goto err_mmio_read_less;
+  }
+
+  rc = ena_com_aenq_init(ena_dev, &aenq_handlers);
+  if (rc) {
+    ena_e("Cannot initialize ENA event queue");
+    goto err_admin_init;
   }
 
   /* The admin queue is always polled. This also masks the admin interrupt,
@@ -354,7 +360,7 @@ int ena_device_init(struct ena_adapter *adapter,
   rc = ena_com_get_dev_attr_feat(ena_dev, get_feat_ctx);
   if (rc) {
     ena_e("Cannot get attribute for ENA device, rc: %d", rc);
-    goto err_admin_init;
+    goto err_aenq_init;
   }
 
   aenq_groups = BIT(ENA_ADMIN_LINK_CHANGE) | BIT(ENA_ADMIN_CONF_NOTIFICATIONS);
@@ -365,8 +371,11 @@ int ena_device_init(struct ena_adapter *adapter,
 
   return 0;
 
-err_admin_init:
+err_aenq_init:
   ena_com_delete_host_info(ena_dev);
+  ena_com_aenq_destroy(ena_dev);
+
+err_admin_init:
   ena_com_admin_destroy(ena_dev);
 
 err_mmio_read_less:
@@ -618,6 +627,7 @@ int ena_dev_init(struct ena_adapter *adapter) {
 
 err_device_destroy:
   ena_com_delete_host_info(ena_dev);
+  ena_com_aenq_destroy(ena_dev);
   ena_com_admin_destroy(ena_dev);
   ena_com_mmio_reg_read_request_destroy(ena_dev);
   return rc;
@@ -662,6 +672,7 @@ void ena_remove(struct ena_adapter *adapter) {
   adapter->intr.reset();
 
   ena_com_delete_host_info(ena_dev);
+  ena_com_aenq_destroy(ena_dev);
   ena_com_admin_destroy(ena_dev);
   ena_com_mmio_reg_read_request_destroy(ena_dev);
 
