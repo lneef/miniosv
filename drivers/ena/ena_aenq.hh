@@ -2,9 +2,8 @@
 
 #pragma once
 
-// The asynchronous event notification queue (AENQ): a ring in host memory
-// into which the device writes events such as a link change. Nothing here
-// blocks, but the queue is meant for thread context and one caller at a time.
+// The asynchronous event notification queue (AENQ): a ring in host memory the
+// device writes events to. Thread context, one caller at a time.
 
 #include <concepts>
 
@@ -27,11 +26,10 @@ public:
   void enable();
 
   // Hands the events written since the last call to `handle`, oldest first.
-  template <std::invocable<const ena_admin_aenq_entry &> F>
-  void poll(F &&handle) {
+  template <std::invocable<const admin::aenq_entry &> F> void poll(F &&handle) {
     bool any = false;
 
-    while (const ena_admin_aenq_entry *event = front()) {
+    while (const admin::aenq_entry *event = front()) {
       handle(*event);
       pop();
       any = true;
@@ -42,7 +40,7 @@ public:
 
 private:
   // The oldest unhandled event, nullptr if there is none.
-  const ena_admin_aenq_entry *front() const;
+  const admin::aenq_entry *front() const;
   void pop();
   // Returns the handled entries to the device.
   void release();

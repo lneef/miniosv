@@ -2,13 +2,9 @@
 
 #pragma once
 
-// The device as its registers BAR presents it: register reads and writes, the
-// reset, and what the registers and the device attributes tell about the
-// device (version, DMA address width, timeouts, features).
-//
-// Thread context only: a register read may take a mutex and spin until the
-// device has answered, the reset sleeps. write() and the registers reg()
-// hands out are plain register accesses.
+// The device as its registers BAR presents it: register access, the reset and
+// what the device tells about itself. Thread context only, except write() and
+// the registers of reg(): a read may take a mutex and spin, the reset sleeps.
 
 #include <algorithm>
 #include <cerrno>
@@ -24,7 +20,7 @@
 #include "drivers/pci-function.hh"
 #include "processor.hh"
 
-#include "ena_defs.hh"
+#include "defs/ena_defs.hh"
 #include "ena_dma.hh"
 
 namespace ena {
@@ -73,7 +69,6 @@ public:
   // The register's value, read_failed if the device did not answer.
   u32 read(u16 offset);
 
-  // Writes a register.
   void write(u16 offset, u32 value) {
     // pci::bar::writel() alone is a plain store.
     processor::store_barrier();
@@ -82,14 +77,13 @@ public:
 
   // The doorbell or interrupt unmask register at `offset`.
   volatile u32 *reg(u32 offset) const {
-    // The device names such a register by its offset and it is written per
-    // queue. A store through the pointer is a plain store:
-    // processor::store_barrier() goes before it.
+    // A store through the pointer is a plain store: the caller puts
+    // processor::store_barrier() before it.
     return static_cast<volatile u32 *>(mmio_a(_regs->get_mmio(), offset));
   }
 
   // Resets the device and reads the admin timeout it asks for.
-  int reset(ena_regs_reset_reason_types reason);
+  int reset(regs::reset_reason_types reason);
 
   // Logs the versions and checks that the driver supports the controller.
   int check_version();
@@ -98,17 +92,17 @@ public:
   int read_dma_width();
 
   // What the device says about itself through the admin queue.
-  void set_attributes(const ena_admin_device_attr_feature_desc &attr) {
+  void set_attributes(const admin::device_attr_feature_desc &attr) {
     _supported_features = attr.supported_features;
     _capabilities = attr.capabilities;
   }
 
   // False for all features until set_attributes().
-  bool supports(ena_admin_aq_feature_id id) const {
-    return _supported_features & BIT(id);
+  bool supports(admin::aq_feature_id id) const {
+    return _supported_features & bit_of(id);
   }
-  bool has_cap(ena_admin_aq_caps_id id) const {
-    return _capabilities & BIT(id);
+  bool has_cap(admin::aq_caps_id id) const {
+    return _capabilities & bit_of(id);
   }
 
   // Valid after read_dma_width().
@@ -138,7 +132,7 @@ namespace controller_detail {
 
 using clock = osv::clock::uptime;
 
-// The unit of the timeouts in ENA_REGS_CAPS.
+// The unit of the timeouts in regs::caps.
 inline constexpr std::chrono::milliseconds caps_timeout_unit{100};
 // For a device that names no admin timeout.
 inline constexpr std::chrono::seconds default_admin_timeout{3};
@@ -148,65 +142,58 @@ inline constexpr u32 max_dma_addr_bits = 48;
 
 // The oldest controller the driver supports: 0.0.1.
 inline constexpr u32 min_ctrl_version =
-    (0 << ENA_REGS_CONTROLLER_VERSION_MAJOR_VERSION_SHIFT) |
-    (0 << ENA_REGS_CONTROLLER_VERSION_MINOR_VERSION_SHIFT) | 1;
+    regs::controller_version::major_version.prep(0) |
+    regs::controller_version::minor_version.prep(0) |
+    regs::controller_version::subminor_version.prep(1);
 
 // Added to the id of a read request to get an id no answer carries.
 inline constexpr u16 read_poison = 0xDEAD;
 
 // A reset reason's two halves. The high one needs extended reset reasons.
-inline constexpr unsigned reset_reason_low_bits = 4;
-inline constexpr unsigned reset_reason_high_bits = 4;
+inline constexpr field<u32> reset_reason_low{3, 0};
+inline constexpr field<u32> reset_reason_high{7, 4};
 
-constexpr u32 reset_ctl_value(u32 reason, bool extended_reasons) {
-  const u32 low = reason & (BIT(reset_reason_low_bits) - 1);
-  const u32 high =
-      (reason >> reset_reason_low_bits) & (BIT(reset_reason_high_bits) - 1);
-  u32 value = ENA_REGS_DEV_CTL_DEV_RESET_MASK |
-              low << ENA_REGS_DEV_CTL_RESET_REASON_SHIFT;
+constexpr u32 reset_ctl_value(regs::reset_reason_types reason,
+                              bool extended_reasons) {
+  const u32 low = reset_reason_low.get(to_underlying(reason));
+  const u32 high = reset_reason_high.get(to_underlying(reason));
+  u32 value =
+      regs::dev_ctl::dev_reset.mask | regs::dev_ctl::reset_reason.prep(low);
 
   if (extended_reasons) {
-    value |= high << ENA_REGS_DEV_CTL_RESET_REASON_EXT_SHIFT;
+    value |= regs::dev_ctl::reset_reason_ext.prep(high);
   } else if (high) {
     // The device would take the low half for another reason.
-    value = ENA_REGS_DEV_CTL_DEV_RESET_MASK |
-            ENA_FIELD_PREP(u32{ENA_REGS_RESET_GENERIC},
-                           ENA_REGS_DEV_CTL_RESET_REASON_MASK,
-                           ENA_REGS_DEV_CTL_RESET_REASON_SHIFT);
+    value = regs::dev_ctl::dev_reset.mask |
+            regs::dev_ctl::reset_reason.prep(regs::reset_reason_types::generic);
   }
   return value;
 }
-static_assert(reset_ctl_value(ENA_REGS_RESET_NORMAL, false) ==
-              ENA_REGS_DEV_CTL_DEV_RESET_MASK);
-static_assert(reset_ctl_value(ENA_REGS_RESET_SHUTDOWN, false) ==
-              (ENA_REGS_DEV_CTL_DEV_RESET_MASK |
-               ENA_FIELD_PREP(u32{ENA_REGS_RESET_SHUTDOWN},
-                              ENA_REGS_DEV_CTL_RESET_REASON_MASK,
-                              ENA_REGS_DEV_CTL_RESET_REASON_SHIFT)));
-static_assert(reset_ctl_value(ENA_REGS_RESET_SHUTDOWN, true) ==
-              reset_ctl_value(ENA_REGS_RESET_SHUTDOWN, false));
-static_assert(reset_ctl_value(ENA_REGS_RESET_DEVICE_REQUEST, false) ==
-              (ENA_REGS_DEV_CTL_DEV_RESET_MASK |
-               ENA_FIELD_PREP(u32{ENA_REGS_RESET_GENERIC},
-                              ENA_REGS_DEV_CTL_RESET_REASON_MASK,
-                              ENA_REGS_DEV_CTL_RESET_REASON_SHIFT)));
-static_assert(reset_ctl_value(ENA_REGS_RESET_DEVICE_REQUEST, true) ==
-              (ENA_REGS_DEV_CTL_DEV_RESET_MASK |
-               ENA_FIELD_PREP(u32{ENA_REGS_RESET_DEVICE_REQUEST} &
-                                  (BIT(reset_reason_low_bits) - 1),
-                              ENA_REGS_DEV_CTL_RESET_REASON_MASK,
-                              ENA_REGS_DEV_CTL_RESET_REASON_SHIFT) |
-               ENA_FIELD_PREP(u32{ENA_REGS_RESET_DEVICE_REQUEST} >>
-                                  reset_reason_low_bits,
-                              ENA_REGS_DEV_CTL_RESET_REASON_EXT_MASK,
-                              ENA_REGS_DEV_CTL_RESET_REASON_EXT_SHIFT)));
+static_assert(reset_ctl_value(regs::reset_reason_types::normal, false) ==
+              regs::dev_ctl::dev_reset.mask);
+static_assert(
+    reset_ctl_value(regs::reset_reason_types::shutdown, false) ==
+    (regs::dev_ctl::dev_reset.mask |
+     regs::dev_ctl::reset_reason.prep(regs::reset_reason_types::shutdown)));
+static_assert(reset_ctl_value(regs::reset_reason_types::shutdown, true) ==
+              reset_ctl_value(regs::reset_reason_types::shutdown, false));
+static_assert(
+    reset_ctl_value(regs::reset_reason_types::device_request, false) ==
+    (regs::dev_ctl::dev_reset.mask |
+     regs::dev_ctl::reset_reason.prep(regs::reset_reason_types::generic)));
+static_assert(reset_ctl_value(regs::reset_reason_types::device_request, true) ==
+              (regs::dev_ctl::dev_reset.mask |
+               regs::dev_ctl::reset_reason.prep(reset_reason_low.get(
+                   to_underlying(regs::reset_reason_types::device_request))) |
+               regs::dev_ctl::reset_reason_ext.prep(reset_reason_high.get(
+                   to_underlying(regs::reset_reason_types::device_request)))));
 
 } // namespace controller_detail
 
 template <register_bar Bar>
 int basic_controller<Bar>::init(Bar &regs, bool readless) {
   // The device gets the buffer whether it is readless or not.
-  _read_resp = dma_buf(sizeof(ena_admin_ena_mmio_req_read_less_resp));
+  _read_resp = dma_buf(sizeof(admin::ena_mmio_req_read_less_resp));
   // No register was written and _regs is not set, so destroy() must not be
   // called after this failure.
   if (!_read_resp)
@@ -220,14 +207,14 @@ int basic_controller<Bar>::init(Bar &regs, bool readless) {
 }
 
 template <register_bar Bar> void basic_controller<Bar>::destroy() {
-  write(ENA_REGS_MMIO_RESP_LO_OFF, 0);
-  write(ENA_REGS_MMIO_RESP_HI_OFF, 0);
+  write(regs::mmio_resp_lo_off, 0);
+  write(regs::mmio_resp_hi_off, 0);
   _read_resp.reset();
 }
 
 template <register_bar Bar> void basic_controller<Bar>::write_read_resp_addr() {
-  write(ENA_REGS_MMIO_RESP_LO_OFF, lower_32_bits(_read_resp.phys()));
-  write(ENA_REGS_MMIO_RESP_HI_OFF, upper_32_bits(_read_resp.phys()));
+  write(regs::mmio_resp_lo_off, lower_32_bits(_read_resp.phys()));
+  write(regs::mmio_resp_hi_off, upper_32_bits(_read_resp.phys()));
 }
 
 template <register_bar Bar> u32 basic_controller<Bar>::read(u16 offset) {
@@ -243,17 +230,15 @@ template <register_bar Bar> u32 basic_controller<Bar>::read(u16 offset) {
   std::lock_guard guard(_read_lock);
 
   // The device writes the answer.
-  volatile auto *resp = _read_resp.as<ena_admin_ena_mmio_req_read_less_resp>();
+  volatile auto *resp = _read_resp.as<admin::ena_mmio_req_read_less_resp>();
   const u16 seq = ++_read_seq;
 
   // An answer to an earlier request must not pass for this one's.
   resp->req_id = u16(seq + controller_detail::read_poison);
   // The device may answer as soon as it has the request; write() puts the
   // store of the id ahead of it.
-  write(ENA_REGS_MMIO_REG_READ_OFF,
-        ENA_FIELD_PREP(u32{offset}, ENA_REGS_MMIO_REG_READ_REG_OFF_MASK,
-                       ENA_REGS_MMIO_REG_READ_REG_OFF_SHIFT) |
-            (seq & ENA_REGS_MMIO_REG_READ_REQ_ID_MASK));
+  write(regs::mmio_reg_read_off, regs::mmio_reg_read::reg_off.prep(offset) |
+                                     regs::mmio_reg_read::req_id.prep(seq));
 
   const auto deadline = clock::now() + read_timeout;
 
@@ -284,7 +269,7 @@ template <register_bar Bar> u32 basic_controller<Bar>::read(u16 offset) {
   return resp->reg_val;
 }
 
-// Polls until ENA_REGS_DEV_STS_RESET_IN_PROGRESS has the given state.
+// Polls until regs::dev_sts::reset_in_progress has the given state.
 template <register_bar Bar>
 int basic_controller<Bar>::wait_reset_state(u32 timeout, u32 state) {
   using controller_detail::clock;
@@ -293,13 +278,13 @@ int basic_controller<Bar>::wait_reset_state(u32 timeout, u32 state) {
       clock::now() + timeout * controller_detail::caps_timeout_unit;
 
   for (u32 polls = 0;; polls++) {
-    const u32 status = read(ENA_REGS_DEV_STS_OFF);
+    const u32 status = read(regs::dev_sts_off);
 
     if (status == read_failed) {
       tprintf_e("ena", "Reg read timeout occurred");
       return -ETIME;
     }
-    if ((status & ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK) == state)
+    if ((status & regs::dev_sts::reset_in_progress.mask) == state)
       return 0;
     if (deadline < clock::now())
       return -ETIME;
@@ -309,50 +294,48 @@ int basic_controller<Bar>::wait_reset_state(u32 timeout, u32 state) {
 }
 
 template <register_bar Bar>
-int basic_controller<Bar>::reset(ena_regs_reset_reason_types reason) {
-  const u32 status = read(ENA_REGS_DEV_STS_OFF);
-  const u32 caps = read(ENA_REGS_CAPS_OFF);
+int basic_controller<Bar>::reset(regs::reset_reason_types reason) {
+  const u32 status = read(regs::dev_sts_off);
+  const u32 caps = read(regs::caps_off);
   int rc;
 
   if (status == read_failed || caps == read_failed) {
     tprintf_e("ena", "Reg read32 timeout occurred");
     return -ETIME;
   }
-  if (!(status & ENA_REGS_DEV_STS_READY_MASK)) {
+  if (!(status & regs::dev_sts::ready.mask)) {
     tprintf_e("ena", "Device isn't ready, can't reset device");
     return -EINVAL;
   }
 
-  const u32 timeout = ENA_FIELD_GET(caps, ENA_REGS_CAPS_RESET_TIMEOUT_MASK,
-                                    ENA_REGS_CAPS_RESET_TIMEOUT_SHIFT);
+  const u32 timeout = regs::caps::reset_timeout.get(caps);
   if (!timeout) {
     tprintf_e("ena", "Invalid timeout value");
     return -EINVAL;
   }
 
   // The first write: the failures above leave the device as it was.
-  write(ENA_REGS_DEV_CTL_OFF,
+  write(regs::dev_ctl_off,
         controller_detail::reset_ctl_value(
-            reason, has_cap(ENA_ADMIN_EXTENDED_RESET_REASONS)));
+            reason, has_cap(admin::aq_caps_id::extended_reset_reasons)));
   // The reset makes the device forget its queues, and also where its answers
   // to read requests go, which the next read needs again.
   write_read_resp_addr();
 
-  rc = wait_reset_state(timeout, ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK);
+  rc = wait_reset_state(timeout, regs::dev_sts::reset_in_progress.mask);
   if (rc) {
     tprintf_e("ena", "Reset indication didn't turn on");
     return rc;
   }
 
-  write(ENA_REGS_DEV_CTL_OFF, 0);
+  write(regs::dev_ctl_off, 0);
   rc = wait_reset_state(timeout, 0);
   if (rc) {
     tprintf_e("ena", "Reset indication didn't turn off");
     return rc;
   }
 
-  const u32 admin_timeout = ENA_FIELD_GET(caps, ENA_REGS_CAPS_ADMIN_CMD_TO_MASK,
-                                          ENA_REGS_CAPS_ADMIN_CMD_TO_SHIFT);
+  const u32 admin_timeout = regs::caps::admin_cmd_to.get(caps);
   if (admin_timeout)
     _admin_timeout = admin_timeout * controller_detail::caps_timeout_unit;
   else
@@ -362,35 +345,28 @@ int basic_controller<Bar>::reset(ena_regs_reset_reason_types reason) {
 }
 
 template <register_bar Bar> int basic_controller<Bar>::check_version() {
-  const u32 ver = read(ENA_REGS_VERSION_OFF);
-  const u32 ctrl_ver = read(ENA_REGS_CONTROLLER_VERSION_OFF);
+  const u32 ver = read(regs::version_off);
+  const u32 ctrl_ver = read(regs::controller_version_off);
 
   if (ver == read_failed || ctrl_ver == read_failed) {
     tprintf_e("ena", "Reg read timeout occurred");
     return -ETIME;
   }
 
-  tprintf_i(
-      "ena", "ENA device version: %d.%d",
-      ENA_FIELD_GET(ver, ENA_REGS_VERSION_MAJOR_VERSION_MASK,
-                    ENA_REGS_VERSION_MAJOR_VERSION_SHIFT),
-      ENA_FIELD_GET(ver, ENA_REGS_VERSION_MINOR_VERSION_MASK, ENA_ZERO_SHIFT));
-  tprintf_i(
-      "ena", "ENA controller version: %d.%d.%d implementation version %d",
-      ENA_FIELD_GET(ctrl_ver, ENA_REGS_CONTROLLER_VERSION_MAJOR_VERSION_MASK,
-                    ENA_REGS_CONTROLLER_VERSION_MAJOR_VERSION_SHIFT),
-      ENA_FIELD_GET(ctrl_ver, ENA_REGS_CONTROLLER_VERSION_MINOR_VERSION_MASK,
-                    ENA_REGS_CONTROLLER_VERSION_MINOR_VERSION_SHIFT),
-      ENA_FIELD_GET(ctrl_ver, ENA_REGS_CONTROLLER_VERSION_SUBMINOR_VERSION_MASK,
-                    ENA_ZERO_SHIFT),
-      ENA_FIELD_GET(ctrl_ver, ENA_REGS_CONTROLLER_VERSION_IMPL_ID_MASK,
-                    ENA_REGS_CONTROLLER_VERSION_IMPL_ID_SHIFT));
+  tprintf_i("ena", "ENA device version: %d.%d",
+            regs::version::major_version.get(ver),
+            regs::version::minor_version.get(ver));
+  tprintf_i("ena", "ENA controller version: %d.%d.%d implementation version %d",
+            regs::controller_version::major_version.get(ctrl_ver),
+            regs::controller_version::minor_version.get(ctrl_ver),
+            regs::controller_version::subminor_version.get(ctrl_ver),
+            regs::controller_version::impl_id.get(ctrl_ver));
 
   // The implementation id does not count.
   const u32 version =
-      ctrl_ver & (ENA_REGS_CONTROLLER_VERSION_MAJOR_VERSION_MASK |
-                  ENA_REGS_CONTROLLER_VERSION_MINOR_VERSION_MASK |
-                  ENA_REGS_CONTROLLER_VERSION_SUBMINOR_VERSION_MASK);
+      ctrl_ver & (regs::controller_version::major_version.mask |
+                  regs::controller_version::minor_version.mask |
+                  regs::controller_version::subminor_version.mask);
 
   if (version < controller_detail::min_ctrl_version) {
     tprintf_e("ena", "ENA ctrl version is lower than the minimal ctrl "
@@ -401,15 +377,14 @@ template <register_bar Bar> int basic_controller<Bar>::check_version() {
 }
 
 template <register_bar Bar> int basic_controller<Bar>::read_dma_width() {
-  const u32 caps = read(ENA_REGS_CAPS_OFF);
+  const u32 caps = read(regs::caps_off);
 
   if (caps == read_failed) {
     tprintf_e("ena", "Reg read timeout occurred");
     return -ETIME;
   }
 
-  const u32 width = ENA_FIELD_GET(caps, ENA_REGS_CAPS_DMA_ADDR_WIDTH_MASK,
-                                  ENA_REGS_CAPS_DMA_ADDR_WIDTH_SHIFT);
+  const u32 width = regs::caps::dma_addr_width.get(caps);
 
   if (width < controller_detail::min_dma_addr_bits ||
       width > controller_detail::max_dma_addr_bits) {

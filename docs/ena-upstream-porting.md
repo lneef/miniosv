@@ -12,17 +12,33 @@ Several helpers share one local implementation. The tables give entry points.
 
 | Local source | What belongs here |
 |---|---|
-| [base/ena_defs/](../drivers/ena/base/ena_defs/) and [ena_defs.hh](../drivers/ena/ena_defs.hh) | Device wire layouts and masks, included through the C++ header |
+| [defs/ena_defs.hh](../drivers/ena/defs/ena_defs.hh) and the `ena_*_defs.hh` it includes | Device wire layouts, enums and fields: registers, admin commands, descriptors |
 | [ena_dma.hh](../drivers/ena/ena_dma.hh) | Contiguous DMA memory, ownership and physical addresses |
 | [ena_controller.hh](../drivers/ena/ena_controller.hh) | Register access, reset, version, DMA width and feature bits |
 | [ena_admin.cc](../drivers/ena/ena_admin.cc) and [ena_aenq.cc](../drivers/ena/ena_aenq.cc) | Admin command transport and asynchronous event ring |
 | [ena.cc](../drivers/ena/ena.cc) and [ena.hh](../drivers/ena/ena.hh) | Probe, feature negotiation, event handlers, queue pairs and public API |
 | [ena_wr.hh](../drivers/ena/ena_wr.hh) | Header-only packet submission and completion |
 
-When updating definitions, compare against DPDK's `base/ena_defs/`. The local
-admin and Ethernet I/O headers omit the generated getter/setter blocks, and the
-local directory omits `ena_gen_info.h`. Preserve the upstream wire layouts,
-masks and shifts. For Linux-only features such as flow steering or hardware
+When updating definitions, compare against DPDK's `base/ena_defs/`. The headers
+in [drivers/ena/defs](../drivers/ena/defs/) hold the definitions the driver uses
+as C++: `ena_regs_defs.hh`, `ena_admin_defs.hh`, `ena_eth_io_defs.hh` and
+`ena_common_defs.hh`. They omit the generated getter/setter blocks,
+`ena_gen_info.h`, and every register, descriptor, enum and union alternative no
+code here refers to. Take a definition a new feature needs from upstream in
+the same form. Preserve the upstream wire layouts, masks and shifts.
+
+| Upstream | MiniOSv |
+|---|---|
+| Prefix `ENA_ADMIN_`/`ena_admin_`, `ENA_ETH_IO_`/`ena_eth_io_`, `ENA_REGS_`, `ena_common_` | Namespace `ena::admin`, `ena::eth_io`, `ena::regs`, `ena` |
+| `struct ena_admin_aq_create_sq_cmd` | `admin::aq_create_sq_cmd`, members named as upstream |
+| `ENA_ETH_IO_TX_DESC_REQ_ID_HI_MASK` and `_SHIFT` | One `ena::field`, a static member below the struct member it lies in: `eth_io::tx_desc::req_id_hi` with `.mask`, `.shift`, `.width`, `.get(word)`, `.prep(value)`. A field named like its member has the suffix `_bits` |
+| `ENA_REGS_CAPS_OFF`, `ENA_REGS_CAPS_RESET_TIMEOUT_MASK` | `regs::caps_off`, `regs::caps::reset_timeout` |
+| `enum ena_admin_sq_direction`, `ENA_ADMIN_SQ_DIRECTION_TX` | `enum class admin::sq_direction`, `admin::sq_direction::tx`. A member that holds one enumerator has the enum as its type |
+| `ENA_ADMIN_RSS_TCP4`, `ENA_ADMIN_LIST_ENTRY_SIZE_256B`, `ENA_ADMIN_LLQ_FEATURE_VERSION_1`, `ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_2` | An enumerator drops the words all enumerators of its enum start with, and gets a word in front where a digit would lead: `flow_hash_proto::tcp4`, `llq_ring_entry_size::size_256b`, `llq_feature_version::v1`, `llq_num_descs_before_header::descs_2` |
+| `BIT(ENA_ADMIN_LINK_CHANGE)` | `ena::bit_of(admin::aenq_group::link_change)` |
+| Count enumerators such as `ENA_ADMIN_RSS_PROTO_NUM` | Constants next to the enum: `admin::rss_proto_num` |
+
+For Linux-only features such as flow steering or hardware
 timestamps, take the required definitions from the matching Linux revision
 and check their command and completion layouts against the local types.
 
@@ -77,7 +93,7 @@ Keep these operations out of I/O interrupt handlers.
 2. `ena_config_host_info()` sends host attributes **before** feature discovery.
    It sets the opcode and feature ID and uses `admin.exec()` directly. After
    success, the adapter owns the host-info DMA page for the device's lifetime.
-3. `ena_get_dev_features()` calls `admin.get_feature(ENA_ADMIN_DEVICE_ATTRIBUTES, resp)`.
+3. `ena_get_dev_features()` calls `admin.get_feature(admin::aq_feature_id::device_attributes, resp)`.
    This query bypasses the initially empty feature bitmap. Its response feeds
    `ctrl.set_attributes()`, after which the feature helpers reject unadvertised
    IDs with `-EOPNOTSUPP`. Request and check the version for a versioned layout,

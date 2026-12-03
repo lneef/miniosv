@@ -34,7 +34,7 @@ enum class ena_bar : int {
   mem = 3,
 };
 
-inline constexpr u32 ena_mmio_disable_reg_read = BIT(0);
+inline constexpr u32 ena_mmio_disable_reg_read = 1 << 0;
 inline constexpr unsigned ena_ctrl_msix_entry = 0;
 
 // Both completion queues of pair q signal this MSI-X entry.
@@ -91,7 +91,6 @@ private:
   ena_adapter *_adapter;
 };
 
-// The device's counters.
 struct basic_stats {
   u64 rx_pkts;
   u64 rx_bytes;
@@ -127,7 +126,7 @@ struct qp_attr {
   sched::cpu *irq_cpu = nullptr;
 };
 
-// The interrupt of a queue pair.
+// Calls the pair's handler and unmasks the interrupt again.
 struct qp_irq {
   irq_handler handler;
   void *ctx;
@@ -136,8 +135,8 @@ struct qp_irq {
 
   // No moderation: the delays are 0 and are not updated.
   static constexpr u32 unmask_value =
-      ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK |
-      ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_MASK;
+      eth_io::intr_reg::intr_unmask.mask |
+      eth_io::intr_reg::no_moderation_update.mask;
 
   void unmask() const {
     processor::store_barrier();
@@ -145,9 +144,8 @@ struct qp_irq {
   }
 
   void operator()() const {
-    // The handler must not block. It may use the pair's queues if nothing
-    // else does at the same time, and a call without new completions is
-    // possible.
+    // The handler must not block and may find no new completions. It may use
+    // the pair's queues if nothing else does at the same time.
     handler(ctx);
     // The device has masked the interrupt when it fired.
     unmask();
@@ -171,7 +169,7 @@ void destroy_qp(ena_adapter *adapter, qp &q);
 // Sets up RSS over the given Rx queues, replacing the device's defaults.
 int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues);
 
-// Read through the admin queue.
+// Reads the device's counters through the admin queue.
 int get_basic_stats(ena_adapter *adapter, basic_stats &stats);
 
 } // namespace ena

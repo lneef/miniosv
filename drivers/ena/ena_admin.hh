@@ -2,17 +2,9 @@
 
 #pragma once
 
-// The admin queue: commands go to the device through a submission ring and
-// their completions come back through a completion ring. Several threads may
-// run commands at the same time.
-//
-// Thread context only. The queue is not irq safe: its state is guarded by a
-// mutex, and a command is polled for by the thread that runs it, which sleeps
-// between the polls. So nothing here may be called from an interrupt handler,
-// or with interrupts or preemption disabled. No interrupt path needs the
-// queue: the driver keeps the admin interrupt masked (mask_irq()) and polls,
-// and the event queue that shares the vector (ena_aenq.hh) has no state in
-// common with this one.
+// The admin queue: commands go to the device through a submission ring, their
+// completions come back through a completion ring. Thread context only, not
+// irq safe: a mutex guards the state and a command sleeps between its polls.
 
 #include <array>
 #include <chrono>
@@ -31,15 +23,18 @@ namespace ena {
 template <class T>
 concept admin_command =
     std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T> &&
-    sizeof(T) <= sizeof(ena_admin_aq_entry) && requires(T cmd) {
-      { cmd.aq_common_descriptor } -> std::same_as<ena_admin_aq_common_desc &>;
+    sizeof(T) <= sizeof(admin::aq_entry) && requires(T cmd) {
+      { cmd.aq_common_descriptor } -> std::same_as<admin::aq_common_desc &>;
     };
 
 // A response is the leading part of an entry of the completion ring.
 template <class T>
 concept admin_response =
-    std::is_trivially_copyable_v<T> && sizeof(T) <= sizeof(ena_admin_acq_entry);
+    std::is_trivially_copyable_v<T> && sizeof(T) <= sizeof(admin::acq_entry);
 
+// Several threads may run commands at the same time. No interrupt path needs
+// the queue: the driver keeps the admin interrupt masked (mask_irq()) and
+// polls, and the event queue that shares the vector has no state in common.
 class admin_queue {
 public:
   static constexpr u16 depth = 32;
@@ -64,15 +59,15 @@ public:
   }
 
   // GET_FEATURE in the given version of the feature's layout.
-  int get_feature(ena_admin_aq_feature_id id, ena_admin_get_feat_resp &resp,
+  int get_feature(admin::aq_feature_id id, admin::get_feat_resp &resp,
                   u8 version = 0, dma_addr_t addr = 0, u32 len = 0);
 
   // SET_FEATURE with the values in cmd.u.
-  int set_feature(ena_admin_aq_feature_id id, ena_admin_set_feat_cmd &cmd,
+  int set_feature(admin::aq_feature_id id, admin::set_feat_cmd &cmd,
                   dma_addr_t addr = 0, u32 len = 0);
 
   // Writes the address of host memory into a command.
-  int set_mem_addr(ena_common_mem_addr &dst, dma_addr_t addr) const;
+  int set_mem_addr(mem_addr &dst, dma_addr_t addr) const;
 
 private:
   enum class cmd_status : u8 {
@@ -88,7 +83,7 @@ private:
     u32 resp_size = 0;
     cmd_status status = cmd_status::submitted;
     // The status the device completed the command with.
-    u8 comp_status = 0;
+    admin::aq_completion_status comp_status = {};
     bool occupied = false;
   };
 
@@ -97,11 +92,11 @@ private:
              context *&ctx);
   int wait(context &ctx);
   void reap();
-  void complete(const ena_admin_acq_entry &cqe);
+  void complete(const admin::acq_entry &cqe);
   void release(context &ctx);
 
   template <class Cmd, class Resp>
-  int feature(ena_admin_aq_opcode opcode, ena_admin_aq_feature_id id, Cmd &cmd,
+  int feature(admin::aq_opcode opcode, admin::aq_feature_id id, Cmd &cmd,
               Resp &resp, dma_addr_t addr, u32 len);
 
   controller *_dev = nullptr;

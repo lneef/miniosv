@@ -4,7 +4,7 @@
  * The data path in drivers/ena/ena_wr.hh only touches the queue memory and the
  * doorbells it is handed, so plain memory can stand in for the device: the
  * test plays the device's side of the rings and decodes what the driver wrote
- * with the descriptor definitions of the base driver.
+ * with the descriptor definitions in drivers/ena/defs/ena_eth_io_defs.hh.
  *
  * The controller in drivers/ena/ena_controller.hh takes the registers BAR as
  * a template parameter. The test hands it one that plays the device: it
@@ -38,17 +38,21 @@ static void section(const char *s) { printf("  - %s\n", s); }
 
 namespace {
 
+namespace admin = ena::admin;
+namespace eth_io = ena::eth_io;
+namespace regs = ena::regs;
+
 constexpr u16 depth = 8;
 
 struct llq_entry {
-  ena_eth_io_tx_meta_desc meta;
-  ena_eth_io_tx_desc desc;
+  eth_io::tx_meta_desc meta;
+  eth_io::tx_desc desc;
   u8 hdr[ena::llq_header_size];
 };
 static_assert(sizeof(llq_entry) == ena::llq_entry_size);
 
 // An entry that continues a send holds tx descs only.
-using desc_line = std::array<ena_eth_io_tx_desc, ena::llq_descs_per_entry>;
+using desc_line = std::array<eth_io::tx_desc, ena::llq_descs_per_entry>;
 static_assert(sizeof(desc_line) == ena::llq_entry_size);
 
 // The device's half of one queue pair.
@@ -72,7 +76,7 @@ template <class Cdesc> struct device_cq {
 struct tx_device {
   alignas(64) std::array<llq_entry, depth> llq{};
   u32 doorbell = 0;
-  device_cq<ena_eth_io_tx_cdesc> cq;
+  device_cq<eth_io::tx_cdesc> cq;
 
   ena::tx_queue driver_side(u16 max_burst = 0) {
     return {{.db = &doorbell, .tail = {.depth = depth}},
@@ -89,9 +93,9 @@ struct tx_device {
 };
 
 struct rx_device {
-  alignas(64) std::array<ena_eth_io_rx_desc, depth> ring{};
+  alignas(64) std::array<eth_io::rx_desc, depth> ring{};
   u32 doorbell = 0;
-  device_cq<ena_eth_io_rx_cdesc_base> cq;
+  device_cq<eth_io::rx_cdesc_base> cq;
 
   ena::rx_queue driver_side() {
     return {{.db = &doorbell, .tail = {.depth = depth}}, ring.data()};
@@ -99,7 +103,7 @@ struct rx_device {
   void complete(u16 id, u16 len, u8 offset, u32 flags) {
     const u32 phase = cq.phase;
     cq.produce() = {
-        .status = flags | (phase << ENA_ETH_IO_RX_CDESC_BASE_PHASE_SHIFT),
+        .status = flags | eth_io::rx_cdesc_base::phase.prep(phase),
         .length = len,
         .req_id = id,
         .offset = offset,
@@ -108,7 +112,7 @@ struct rx_device {
 };
 
 constexpr u32 rx_whole_packet =
-    ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK | ENA_ETH_IO_RX_CDESC_BASE_LAST_MASK;
+    eth_io::rx_cdesc_base::first.mask | eth_io::rx_cdesc_base::last.mask;
 
 std::vector<u8> packet(size_t len) {
   std::vector<u8> data(len);
@@ -127,12 +131,8 @@ ena::send_wr single(u16 id, std::span<const u8> data, u64 paddr,
 }
 
 u16 req_id(const llq_entry &e) {
-  const u32 lo =
-      ENA_FIELD_GET(e.desc.meta_ctrl, ENA_ETH_IO_TX_DESC_REQ_ID_LO_MASK,
-                    ENA_ETH_IO_TX_DESC_REQ_ID_LO_SHIFT);
-  const u32 hi =
-      ENA_FIELD_GET(e.desc.len_ctrl, ENA_ETH_IO_TX_DESC_REQ_ID_HI_MASK,
-                    ENA_ETH_IO_TX_DESC_REQ_ID_HI_SHIFT);
+  const u32 lo = eth_io::tx_desc::req_id_lo.get(e.desc.meta_ctrl);
+  const u32 hi = eth_io::tx_desc::req_id_hi.get(e.desc.len_ctrl);
   return u16(lo | (hi << ena::req_id_lo_bits));
 }
 
@@ -154,33 +154,31 @@ void check_send_layout(size_t len) {
   const llq_entry &e = dev.llq[0];
   const size_t push = std::min<size_t>(len, ena::llq_header_size);
 
-  constexpr u32 meta_set = ENA_ETH_IO_TX_META_DESC_META_DESC_MASK |
-                           ENA_ETH_IO_TX_META_DESC_EXT_VALID_MASK |
-                           ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_MASK |
-                           ENA_ETH_IO_TX_META_DESC_META_STORE_MASK |
-                           ENA_ETH_IO_TX_META_DESC_FIRST_MASK |
-                           ENA_ETH_IO_TX_META_DESC_PHASE_MASK;
+  constexpr u32 meta_set = eth_io::tx_meta_desc::meta_desc.mask |
+                           eth_io::tx_meta_desc::ext_valid.mask |
+                           eth_io::tx_meta_desc::eth_meta_type.mask |
+                           eth_io::tx_meta_desc::meta_store.mask |
+                           eth_io::tx_meta_desc::first.mask |
+                           eth_io::tx_meta_desc::phase.mask;
   CHECK(e.meta.len_ctrl == meta_set);
   CHECK(e.meta.word1 == 0);
   CHECK(e.meta.word2 == 0);
   CHECK(e.meta.reserved == 0);
 
-  constexpr u32 desc_flags = ENA_ETH_IO_TX_DESC_PHASE_MASK |
-                             ENA_ETH_IO_TX_DESC_LAST_MASK |
-                             ENA_ETH_IO_TX_DESC_COMP_REQ_MASK;
+  constexpr u32 desc_flags = eth_io::tx_desc::phase.mask |
+                             eth_io::tx_desc::last.mask |
+                             eth_io::tx_desc::comp_req.mask;
   constexpr u32 desc_fields =
-      ENA_ETH_IO_TX_DESC_LENGTH_MASK | ENA_ETH_IO_TX_DESC_REQ_ID_HI_MASK;
+      eth_io::tx_desc::length.mask | eth_io::tx_desc::req_id_hi.mask;
   CHECK((e.desc.len_ctrl & ~desc_fields) == desc_flags);
-  CHECK((e.desc.len_ctrl & ENA_ETH_IO_TX_DESC_LENGTH_MASK) == len - push);
+  CHECK((e.desc.len_ctrl & eth_io::tx_desc::length.mask) == len - push);
   CHECK(req_id(e) == id);
-  CHECK((e.desc.meta_ctrl & ~ENA_ETH_IO_TX_DESC_REQ_ID_LO_MASK) == 0);
-  CHECK(ENA_FIELD_GET(e.desc.buff_addr_hi_hdr_sz,
-                      ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK,
-                      ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT) == push);
+  CHECK((e.desc.meta_ctrl & ~eth_io::tx_desc::req_id_lo.mask) == 0);
+  CHECK(eth_io::tx_desc::header_length.get(e.desc.buff_addr_hi_hdr_sz) == push);
 
   const u64 addr =
       e.desc.buff_addr_lo |
-      (u64(e.desc.buff_addr_hi_hdr_sz & ENA_ETH_IO_TX_DESC_ADDR_HI_MASK) << 32);
+      (u64(e.desc.buff_addr_hi_hdr_sz & eth_io::tx_desc::addr_hi.mask) << 32);
   CHECK(addr == (len > push ? paddr + push : 0));
 
   CHECK(memcmp(e.hdr, data.data(), push) == 0);
@@ -219,29 +217,23 @@ void test_send_meta() {
   const llq_entry &e = dev.llq[0];
   const u32 ctrl = e.desc.meta_ctrl;
 
-  CHECK((ctrl & ENA_ETH_IO_TX_DESC_L3_PROTO_IDX_MASK) ==
-        ENA_ETH_IO_L3_PROTO_IPV4);
-  CHECK(ENA_FIELD_GET(ctrl, ENA_ETH_IO_TX_DESC_L4_PROTO_IDX_MASK,
-                      ENA_ETH_IO_TX_DESC_L4_PROTO_IDX_SHIFT) ==
-        ENA_ETH_IO_L4_PROTO_TCP);
-  CHECK(ctrl & ENA_ETH_IO_TX_DESC_L3_CSUM_EN_MASK);
-  CHECK(ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK);
-  CHECK(ctrl & ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
-  CHECK(ctrl & ENA_ETH_IO_TX_DESC_DF_MASK);
-  CHECK(!(ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK));
+  CHECK(eth_io::tx_desc::l3_proto_idx.get(ctrl) ==
+        ena::to_underlying(eth_io::l3_proto_index::ipv4));
+  CHECK(eth_io::tx_desc::l4_proto_idx.get(ctrl) ==
+        ena::to_underlying(eth_io::l4_proto_index::tcp));
+  CHECK(ctrl & eth_io::tx_desc::l3_csum_en.mask);
+  CHECK(ctrl & eth_io::tx_desc::l4_csum_en.mask);
+  CHECK(ctrl & eth_io::tx_desc::tso_en.mask);
+  CHECK(ctrl & eth_io::tx_desc::df.mask);
+  CHECK(!(ctrl & eth_io::tx_desc::l4_csum_partial.mask));
   CHECK(req_id(e) == 3);
 
   const u32 word2 = e.meta.word2;
-  CHECK((word2 & ENA_ETH_IO_TX_META_DESC_L3_HDR_LEN_MASK) == 20);
-  CHECK(ENA_FIELD_GET(word2, ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_MASK,
-                      ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_SHIFT) == 14);
-  CHECK(ENA_FIELD_GET(word2, ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_MASK,
-                      ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_SHIFT) == 5);
-  const u32 mss_lo = ENA_FIELD_GET(word2, ENA_ETH_IO_TX_META_DESC_MSS_LO_MASK,
-                                   ENA_ETH_IO_TX_META_DESC_MSS_LO_SHIFT);
-  const u32 mss_hi =
-      ENA_FIELD_GET(e.meta.len_ctrl, ENA_ETH_IO_TX_META_DESC_MSS_HI_MASK,
-                    ENA_ETH_IO_TX_META_DESC_MSS_HI_SHIFT);
+  CHECK((word2 & eth_io::tx_meta_desc::l3_hdr_len.mask) == 20);
+  CHECK(eth_io::tx_meta_desc::l3_hdr_off.get(word2) == 14);
+  CHECK(eth_io::tx_meta_desc::l4_hdr_len_in_words.get(word2) == 5);
+  const u32 mss_lo = eth_io::tx_meta_desc::mss_lo.get(word2);
+  const u32 mss_hi = eth_io::tx_meta_desc::mss_hi.get(e.meta.len_ctrl);
   CHECK((mss_lo | (mss_hi << ena::mss_lo_bits)) == 0x2e9b);
 }
 
@@ -279,11 +271,8 @@ void test_send_ring() {
       const llq_entry &e = dev.llq[id & (depth - 1)];
       const u32 lap_phase = ((id / depth) & 1) ^ 1;
       phases &= req_id(e) == id;
-      phases &= ENA_FIELD_GET(e.desc.len_ctrl, ENA_ETH_IO_TX_DESC_PHASE_MASK,
-                              ENA_ETH_IO_TX_DESC_PHASE_SHIFT) == lap_phase;
-      phases &=
-          ENA_FIELD_GET(e.meta.len_ctrl, ENA_ETH_IO_TX_META_DESC_PHASE_MASK,
-                        ENA_ETH_IO_TX_META_DESC_PHASE_SHIFT) == lap_phase;
+      phases &= eth_io::tx_desc::phase.get(e.desc.len_ctrl) == lap_phase;
+      phases &= eth_io::tx_meta_desc::phase.get(e.meta.len_ctrl) == lap_phase;
     }
     CHECK(phases);
 
@@ -333,49 +322,48 @@ struct sent {
 
 u32 lap_phase(u16 idx) { return ((idx / depth) & 1) ^ 1; }
 
-ena::tx_buf buf_of(const ena_eth_io_tx_desc &d) {
+ena::tx_buf buf_of(const eth_io::tx_desc &d) {
   return {.paddr = d.buff_addr_lo |
-                   (u64(d.buff_addr_hi_hdr_sz & ENA_ETH_IO_TX_DESC_ADDR_HI_MASK)
+                   (u64(d.buff_addr_hi_hdr_sz & eth_io::tx_desc::addr_hi.mask)
                     << 32),
-          .len = d.len_ctrl & ENA_ETH_IO_TX_DESC_LENGTH_MASK};
+          .len = d.len_ctrl & eth_io::tx_desc::length.mask};
 }
 
 sent device_read(const tx_device &dev, u16 idx) {
-  constexpr u32 meta_flags = ENA_ETH_IO_TX_META_DESC_META_DESC_MASK |
-                             ENA_ETH_IO_TX_META_DESC_EXT_VALID_MASK |
-                             ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_MASK |
-                             ENA_ETH_IO_TX_META_DESC_META_STORE_MASK |
-                             ENA_ETH_IO_TX_META_DESC_FIRST_MASK;
-  constexpr u32 desc_fields = ENA_ETH_IO_TX_DESC_LENGTH_MASK |
-                              ENA_ETH_IO_TX_DESC_REQ_ID_HI_MASK |
-                              ENA_ETH_IO_TX_DESC_LAST_MASK;
+  constexpr u32 meta_flags = eth_io::tx_meta_desc::meta_desc.mask |
+                             eth_io::tx_meta_desc::ext_valid.mask |
+                             eth_io::tx_meta_desc::eth_meta_type.mask |
+                             eth_io::tx_meta_desc::meta_store.mask |
+                             eth_io::tx_meta_desc::first.mask;
+  constexpr u32 desc_fields = eth_io::tx_desc::length.mask |
+                              eth_io::tx_desc::req_id_hi.mask |
+                              eth_io::tx_desc::last.mask;
   const llq_entry &e = dev.llq[idx & (depth - 1)];
   u32 phase = lap_phase(idx);
   sent s;
 
-  s.framed &= e.meta.len_ctrl ==
-              (meta_flags | (phase << ENA_ETH_IO_TX_META_DESC_PHASE_SHIFT));
-  s.framed &= (e.desc.len_ctrl & ~desc_fields) ==
-              (ENA_ETH_IO_TX_DESC_COMP_REQ_MASK |
-               (phase << ENA_ETH_IO_TX_DESC_PHASE_SHIFT));
+  s.framed &=
+      e.meta.len_ctrl == (meta_flags | eth_io::tx_meta_desc::phase.prep(phase));
+  s.framed &=
+      (e.desc.len_ctrl & ~desc_fields) ==
+      (eth_io::tx_desc::comp_req.mask | eth_io::tx_desc::phase.prep(phase));
   s.id = req_id(e);
   // No offload was asked for, and the bits between address and header length
   // are reserved.
-  s.framed &= (e.desc.meta_ctrl & ~ENA_ETH_IO_TX_DESC_REQ_ID_LO_MASK) == 0;
+  s.framed &= (e.desc.meta_ctrl & ~eth_io::tx_desc::req_id_lo.mask) == 0;
   s.framed &= (e.desc.buff_addr_hi_hdr_sz &
-               ~(ENA_ETH_IO_TX_DESC_ADDR_HI_MASK |
-                 ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK)) == 0;
+               ~(eth_io::tx_desc::addr_hi.mask |
+                 eth_io::tx_desc::header_length.mask)) == 0;
 
-  const size_t push = ENA_FIELD_GET(e.desc.buff_addr_hi_hdr_sz,
-                                    ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK,
-                                    ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT);
+  const size_t push =
+      eth_io::tx_desc::header_length.get(e.desc.buff_addr_hi_hdr_sz);
   s.framed &= push <= sizeof(e.hdr);
   s.pushed.assign(e.hdr, e.hdr + std::min(push, sizeof(e.hdr)));
   for (size_t i = push; i < sizeof(e.hdr); i++) {
     s.framed &= e.hdr[i] == 0;
   }
 
-  bool last = e.desc.len_ctrl & ENA_ETH_IO_TX_DESC_LAST_MASK;
+  bool last = e.desc.len_ctrl & eth_io::tx_desc::last.mask;
   if (buf_of(e.desc).len) {
     s.bufs.push_back(buf_of(e.desc));
   } else {
@@ -387,19 +375,18 @@ sent device_read(const tx_device &dev, u16 idx) {
     const desc_line &line = dev.line(idx + s.entries);
     phase = lap_phase(idx + s.entries);
     s.entries++;
-    for (const ena_eth_io_tx_desc &d : line) {
+    for (const eth_io::tx_desc &d : line) {
       if (last) {
         s.framed &= !d.len_ctrl && !d.meta_ctrl && !d.buff_addr_lo &&
                     !d.buff_addr_hi_hdr_sz;
         continue;
       }
-      last = d.len_ctrl & ENA_ETH_IO_TX_DESC_LAST_MASK;
-      s.framed &= (d.len_ctrl & ~(ENA_ETH_IO_TX_DESC_LENGTH_MASK |
-                                  ENA_ETH_IO_TX_DESC_LAST_MASK)) ==
-                  (phase << ENA_ETH_IO_TX_DESC_PHASE_SHIFT);
+      last = d.len_ctrl & eth_io::tx_desc::last.mask;
+      s.framed &= (d.len_ctrl & ~(eth_io::tx_desc::length.mask |
+                                  eth_io::tx_desc::last.mask)) ==
+                  eth_io::tx_desc::phase.prep(phase);
       s.framed &= d.meta_ctrl == 0 && buf_of(d).len != 0;
-      s.framed &=
-          (d.buff_addr_hi_hdr_sz & ~ENA_ETH_IO_TX_DESC_ADDR_HI_MASK) == 0;
+      s.framed &= (d.buff_addr_hi_hdr_sz & ~eth_io::tx_desc::addr_hi.mask) == 0;
       s.bufs.push_back(buf_of(d));
     }
   }
@@ -655,10 +642,10 @@ void test_recv() {
 
   bool descs = true;
   for (u16 i = 0; i < depth - 1; i++) {
-    const ena_eth_io_rx_desc &d = dev.ring[i];
+    const eth_io::rx_desc &d = dev.ring[i];
     constexpr u8 ctrl =
-        ENA_ETH_IO_RX_DESC_FIRST_MASK | ENA_ETH_IO_RX_DESC_LAST_MASK |
-        ENA_ETH_IO_RX_DESC_COMP_REQ_MASK | ENA_ETH_IO_RX_DESC_PHASE_MASK;
+        eth_io::rx_desc::first.mask | eth_io::rx_desc::last.mask |
+        eth_io::rx_desc::comp_req.mask | eth_io::rx_desc::phase.mask;
     descs &= d.length == 9216 && d.ctrl == ctrl && d.req_id == wrs[i].id;
     descs &= d.buff_addr_lo == u32(wrs[i].paddr);
     descs &= d.buff_addr_hi == u16(wrs[i].paddr >> 32);
@@ -669,21 +656,22 @@ void test_recv() {
   CHECK(ena::poll_recv_cq(c, q, wc) == 0);
 
   const u32 flags =
-      rx_whole_packet | ENA_ETH_IO_L3_PROTO_IPV4 |
-      (ENA_ETH_IO_L4_PROTO_UDP << ENA_ETH_IO_RX_CDESC_BASE_L4_PROTO_IDX_SHIFT);
+      rx_whole_packet |
+      eth_io::rx_cdesc_base::l3_proto_idx.prep(eth_io::l3_proto_index::ipv4) |
+      eth_io::rx_cdesc_base::l4_proto_idx.prep(eth_io::l4_proto_index::udp);
   dev.complete(0x4002, 1514, 0, flags);
   dev.complete(0x4000, 60, 2, flags);
   CHECK(ena::poll_recv_cq(c, q, wc) == 2);
   CHECK(wc[0].id == 0x4002 && wc[0].len == 1514 && wc[0].offset == 0);
   CHECK(wc[1].id == 0x4000 && wc[1].len == 60 && wc[1].offset == 2);
-  CHECK((wc[0].status & ~ENA_ETH_IO_RX_CDESC_BASE_PHASE_MASK) == flags);
+  CHECK((wc[0].status & ~eth_io::rx_cdesc_base::phase.mask) == flags);
 
   // Two buffers came back, so two can be posted: the tail wraps here and
   // the second descriptor carries the other phase.
   CHECK(ena::post_recv(q, wrs) == 2);
   CHECK(dev.doorbell == depth + 1);
-  CHECK((dev.ring[depth - 1].ctrl & ENA_ETH_IO_RX_DESC_PHASE_MASK) == 1);
-  CHECK((dev.ring[0].ctrl & ENA_ETH_IO_RX_DESC_PHASE_MASK) == 0);
+  CHECK((dev.ring[depth - 1].ctrl & eth_io::rx_desc::phase.mask) == 1);
+  CHECK((dev.ring[0].ctrl & eth_io::rx_desc::phase.mask) == 0);
 
   // Completions across the wrap of the completion ring.
   for (u16 i = 0; i < depth - 1; i++) {
@@ -716,8 +704,8 @@ void test_qp_irq() {
                   &probe, &probe.unmask_reg};
 
   // The unmask carries no delays and marks them as not updated.
-  constexpr u32 unmask = ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK |
-                         ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_MASK;
+  constexpr u32 unmask = eth_io::intr_reg::intr_unmask.mask |
+                         eth_io::intr_reg::no_moderation_update.mask;
 
   for (unsigned call = 1; call <= 2; call++) {
     probe.unmask_reg = 0;
@@ -767,21 +755,21 @@ struct test_bar {
     writes.push_back({u32(offset), value});
 
     switch (offset) {
-    case ENA_REGS_MMIO_REG_READ_OFF:
+    case regs::mmio_reg_read_off:
       ++read_requests;
       last_request = value;
       answer(value);
       break;
-    case ENA_REGS_DEV_CTL_OFF:
-      if (value & ENA_REGS_DEV_CTL_DEV_RESET_MASK) {
+    case regs::dev_ctl_off:
+      if (value & regs::dev_ctl::dev_reset.mask) {
         // A reset makes the device forget the buffer for its answers.
-        at(ENA_REGS_MMIO_RESP_LO_OFF) = 0;
-        at(ENA_REGS_MMIO_RESP_HI_OFF) = 0;
+        at(regs::mmio_resp_lo_off) = 0;
+        at(regs::mmio_resp_hi_off) = 0;
         if (mode != fault::reset_never_starts) {
-          at(ENA_REGS_DEV_STS_OFF) |= ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK;
+          at(regs::dev_sts_off) |= regs::dev_sts::reset_in_progress.mask;
         }
       } else if (mode != fault::reset_never_ends) {
-        at(ENA_REGS_DEV_STS_OFF) &= ~ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK;
+        at(regs::dev_sts_off) &= ~regs::dev_sts::reset_in_progress.mask;
       }
       break;
     default:
@@ -795,7 +783,7 @@ struct test_bar {
   std::vector<reg_write> control_writes() const {
     std::vector<reg_write> out;
     for (const reg_write &w : writes) {
-      if (w.offset != ENA_REGS_MMIO_REG_READ_OFF) {
+      if (w.offset != regs::mmio_reg_read_off) {
         out.push_back(w);
       }
     }
@@ -804,15 +792,15 @@ struct test_bar {
 
 private:
   void answer(u32 request) {
-    const u64 addr = u64(at(ENA_REGS_MMIO_RESP_HI_OFF)) << 32 |
-                     at(ENA_REGS_MMIO_RESP_LO_OFF);
+    const u64 addr =
+        u64(at(regs::mmio_resp_hi_off)) << 32 | at(regs::mmio_resp_lo_off);
     if (!addr) {
       return;
     }
 
-    auto *resp = mmu::phys_cast<ena_admin_ena_mmio_req_read_less_resp>(addr);
-    const u16 id = request & ENA_REGS_MMIO_REG_READ_REQ_ID_MASK;
-    const u16 offset = request >> ENA_REGS_MMIO_REG_READ_REG_OFF_SHIFT;
+    auto *resp = mmu::phys_cast<admin::ena_mmio_req_read_less_resp>(addr);
+    const u16 id = regs::mmio_reg_read::req_id.get(request);
+    const u16 offset = regs::mmio_reg_read::reg_off.get(request);
 
     // The driver has to mark the buffer before the device has the request.
     if (resp->req_id != u16(id + 0xDEAD)) {
@@ -835,12 +823,9 @@ using fault = test_bar::fault;
 using reg_write = test_bar::reg_write;
 
 constexpr u32 caps_value(u32 reset_timeout, u32 dma_width, u32 admin_timeout) {
-  return ENA_FIELD_PREP(reset_timeout, ENA_REGS_CAPS_RESET_TIMEOUT_MASK,
-                        ENA_REGS_CAPS_RESET_TIMEOUT_SHIFT) |
-         ENA_FIELD_PREP(dma_width, ENA_REGS_CAPS_DMA_ADDR_WIDTH_MASK,
-                        ENA_REGS_CAPS_DMA_ADDR_WIDTH_SHIFT) |
-         ENA_FIELD_PREP(admin_timeout, ENA_REGS_CAPS_ADMIN_CMD_TO_MASK,
-                        ENA_REGS_CAPS_ADMIN_CMD_TO_SHIFT);
+  return regs::caps::reset_timeout.prep(reset_timeout) |
+         regs::caps::dma_addr_width.prep(dma_width) |
+         regs::caps::admin_cmd_to.prep(admin_timeout);
 }
 
 // A ready device behind a controller. The reset timeout of 2 is 200 ms.
@@ -853,16 +838,16 @@ struct ctrl_fixture {
   u32 resp_hi = 0;
 
   explicit ctrl_fixture(bool readless) : readless(readless) {
-    bar.at(ENA_REGS_DEV_STS_OFF) = ENA_REGS_DEV_STS_READY_MASK;
-    bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, 48, 6);
+    bar.at(regs::dev_sts_off) = regs::dev_sts::ready.mask;
+    bar.at(regs::caps_off) = caps_value(2, 48, 6);
 
     ready = ctrl.init(bar, readless) == 0;
     CHECK(ready);
     // The buffer for the answers is handed over in both read modes.
     CHECK(bar.writes.size() == 2);
     if (bar.writes.size() == 2) {
-      CHECK(bar.writes[0].offset == ENA_REGS_MMIO_RESP_LO_OFF);
-      CHECK(bar.writes[1].offset == ENA_REGS_MMIO_RESP_HI_OFF);
+      CHECK(bar.writes[0].offset == regs::mmio_resp_lo_off);
+      CHECK(bar.writes[1].offset == regs::mmio_resp_hi_off);
       resp_lo = bar.writes[0].value;
       resp_hi = bar.writes[1].value;
     }
@@ -880,8 +865,8 @@ struct ctrl_fixture {
     bar.writes.clear();
     ctrl.destroy();
     CHECK((bar.writes == std::vector<reg_write>{
-                             {ENA_REGS_MMIO_RESP_LO_OFF, 0},
-                             {ENA_REGS_MMIO_RESP_HI_OFF, 0},
+                             {regs::mmio_resp_lo_off, 0},
+                             {regs::mmio_resp_hi_off, 0},
                          }));
   }
 };
@@ -902,38 +887,36 @@ void test_ctrl_read() {
   section("controller: a register is read directly or by a read request");
   {
     ctrl_fixture f(false);
-    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
-    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == 0x1234'5678);
+    f.bar.at(regs::version_off) = 0x1234'5678;
+    CHECK(f.ctrl.read(regs::version_off) == 0x1234'5678);
     CHECK(f.bar.direct_reads == 1);
     CHECK(f.bar.read_requests == 0);
     CHECK(f.bar.writes.empty());
   }
   {
     ctrl_fixture f(true);
-    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
-    f.bar.at(ENA_REGS_AENQ_CAPS_OFF) = 0x0bad'cafe;
+    f.bar.at(regs::version_off) = 0x1234'5678;
+    f.bar.at(regs::aenq_caps_off) = 0x0bad'cafe;
 
-    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == 0x1234'5678);
+    CHECK(f.ctrl.read(regs::version_off) == 0x1234'5678);
     const u32 first = f.bar.last_request;
-    CHECK(f.ctrl.read(ENA_REGS_AENQ_CAPS_OFF) == 0x0bad'cafe);
+    CHECK(f.ctrl.read(regs::aenq_caps_off) == 0x0bad'cafe);
     const u32 second = f.bar.last_request;
 
     CHECK(f.bar.direct_reads == 0);
     CHECK(f.bar.read_requests == 2);
     // A request names the register and carries the next id.
-    CHECK(first >> ENA_REGS_MMIO_REG_READ_REG_OFF_SHIFT ==
-          ENA_REGS_VERSION_OFF);
-    CHECK(second >> ENA_REGS_MMIO_REG_READ_REG_OFF_SHIFT ==
-          ENA_REGS_AENQ_CAPS_OFF);
-    CHECK((second & ENA_REGS_MMIO_REG_READ_REQ_ID_MASK) ==
-          (first & ENA_REGS_MMIO_REG_READ_REQ_ID_MASK) + 1);
+    CHECK(regs::mmio_reg_read::reg_off.get(first) == regs::version_off);
+    CHECK(regs::mmio_reg_read::reg_off.get(second) == regs::aenq_caps_off);
+    CHECK(regs::mmio_reg_read::req_id.get(second) ==
+          regs::mmio_reg_read::req_id.get(first) + 1);
     CHECK(f.bar.control_writes().empty());
   }
   {
     ctrl_fixture f(true);
-    CHECK(f.ctrl.reg(ENA_REGS_AQ_DB_OFF) == &f.bar.at(ENA_REGS_AQ_DB_OFF));
-    f.ctrl.write(ENA_REGS_INTR_MASK_OFF, 1);
-    CHECK(f.bar.at(ENA_REGS_INTR_MASK_OFF) == 1);
+    CHECK(f.ctrl.reg(regs::aq_db_off) == &f.bar.at(regs::aq_db_off));
+    f.ctrl.write(regs::intr_mask_off, 1);
+    CHECK(f.bar.at(regs::intr_mask_off) == 1);
   }
 }
 
@@ -942,40 +925,39 @@ void test_ctrl_read_failures() {
           "(logs errors)");
   for (fault mode : {fault::no_answer, fault::stale_id}) {
     ctrl_fixture f(true);
-    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
+    f.bar.at(regs::version_off) = 0x1234'5678;
     f.bar.mode = mode;
 
     u32 value = 0;
     const auto took =
-        elapsed_ms([&] { value = f.ctrl.read(ENA_REGS_VERSION_OFF); });
+        elapsed_ms([&] { value = f.ctrl.read(regs::version_off); });
     CHECK(value == test_controller::read_failed);
     CHECK(lasted(took, test_controller::read_timeout));
 
     // The failed read is not in the way of the next one.
     f.bar.mode = fault::none;
-    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == 0x1234'5678);
+    CHECK(f.ctrl.read(regs::version_off) == 0x1234'5678);
   }
   {
     ctrl_fixture f(true);
-    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
+    f.bar.at(regs::version_off) = 0x1234'5678;
     f.bar.mode = fault::wrong_offset;
-    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == test_controller::read_failed);
+    CHECK(f.ctrl.read(regs::version_off) == test_controller::read_failed);
   }
 }
 
-constexpr u32 reset_reason(u32 reason) {
-  return ENA_REGS_DEV_CTL_DEV_RESET_MASK |
-         ENA_FIELD_PREP(reason, ENA_REGS_DEV_CTL_RESET_REASON_MASK,
-                        ENA_REGS_DEV_CTL_RESET_REASON_SHIFT);
+constexpr u32 reset_reason(ena::field_value auto reason) {
+  return regs::dev_ctl::dev_reset.mask |
+         regs::dev_ctl::reset_reason.prep(reason);
 }
 
 // The registers a reset that succeeds writes, in their order.
 std::vector<reg_write> reset_writes(const ctrl_fixture &f, u32 ctl) {
   return {
-      {ENA_REGS_DEV_CTL_OFF, ctl},
-      {ENA_REGS_MMIO_RESP_LO_OFF, f.resp_lo},
-      {ENA_REGS_MMIO_RESP_HI_OFF, f.resp_hi},
-      {ENA_REGS_DEV_CTL_OFF, 0},
+      {regs::dev_ctl_off, ctl},
+      {regs::mmio_resp_lo_off, f.resp_lo},
+      {regs::mmio_resp_hi_off, f.resp_hi},
+      {regs::dev_ctl_off, 0},
   };
 }
 
@@ -987,51 +969,49 @@ void test_ctrl_reset() {
     // The device forgets the answer buffer in the reset: with read requests
     // the reset only gets through if the buffer is written again before the
     // first poll of the status.
-    CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == 0);
+    CHECK(f.ctrl.reset(regs::reset_reason_types::normal) == 0);
     CHECK(f.bar.control_writes() ==
-          reset_writes(f, ENA_REGS_DEV_CTL_DEV_RESET_MASK));
+          reset_writes(f, regs::dev_ctl::dev_reset.mask));
     CHECK(f.ctrl.admin_timeout() == std::chrono::milliseconds(600));
-    CHECK(!(f.bar.at(ENA_REGS_DEV_STS_OFF) &
-            ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK));
+    CHECK(
+        !(f.bar.at(regs::dev_sts_off) & regs::dev_sts::reset_in_progress.mask));
   }
   {
     ctrl_fixture f(true);
-    f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, 48, 0);
-    CHECK(f.ctrl.reset(ENA_REGS_RESET_SHUTDOWN) == 0);
+    f.bar.at(regs::caps_off) = caps_value(2, 48, 0);
+    CHECK(f.ctrl.reset(regs::reset_reason_types::shutdown) == 0);
     CHECK(f.bar.control_writes() ==
-          reset_writes(f, reset_reason(ENA_REGS_RESET_SHUTDOWN)));
+          reset_writes(f, reset_reason(regs::reset_reason_types::shutdown)));
     // A device that names no admin timeout gets the default.
     CHECK(f.ctrl.admin_timeout() == std::chrono::seconds(3));
   }
 
   section("controller: a reason past the low four bits needs the capability");
-  static_assert(ENA_REGS_RESET_DEVICE_REQUEST == 0x13);
+  static_assert(ena::to_underlying(regs::reset_reason_types::device_request) ==
+                0x13);
   {
     ctrl_fixture f(true);
-    CHECK(f.ctrl.reset(ENA_REGS_RESET_DEVICE_REQUEST) == 0);
+    CHECK(f.ctrl.reset(regs::reset_reason_types::device_request) == 0);
     CHECK(f.bar.control_writes() ==
-          reset_writes(f, reset_reason(ENA_REGS_RESET_GENERIC)));
+          reset_writes(f, reset_reason(regs::reset_reason_types::generic)));
   }
   {
     ctrl_fixture f(true);
-    ena_admin_device_attr_feature_desc attr{};
-    attr.capabilities = BIT(ENA_ADMIN_EXTENDED_RESET_REASONS);
-    attr.supported_features = BIT(ENA_ADMIN_LLQ);
+    admin::device_attr_feature_desc attr{};
+    attr.capabilities = ena::bit_of(admin::aq_caps_id::extended_reset_reasons);
+    attr.supported_features = ena::bit_of(admin::aq_feature_id::llq);
 
-    CHECK(!f.ctrl.has_cap(ENA_ADMIN_EXTENDED_RESET_REASONS));
-    CHECK(!f.ctrl.supports(ENA_ADMIN_LLQ));
+    CHECK(!f.ctrl.has_cap(admin::aq_caps_id::extended_reset_reasons));
+    CHECK(!f.ctrl.supports(admin::aq_feature_id::llq));
     f.ctrl.set_attributes(attr);
-    CHECK(f.ctrl.has_cap(ENA_ADMIN_EXTENDED_RESET_REASONS));
-    CHECK(!f.ctrl.has_cap(ENA_ADMIN_ENI_STATS));
-    CHECK(f.ctrl.supports(ENA_ADMIN_LLQ));
+    CHECK(f.ctrl.has_cap(admin::aq_caps_id::extended_reset_reasons));
+    CHECK(!f.ctrl.has_cap(admin::aq_caps_id::eni_stats));
+    CHECK(f.ctrl.supports(admin::aq_feature_id::llq));
 
-    CHECK(f.ctrl.reset(ENA_REGS_RESET_DEVICE_REQUEST) == 0);
+    CHECK(f.ctrl.reset(regs::reset_reason_types::device_request) == 0);
     CHECK(f.bar.control_writes() ==
-          reset_writes(
-              f, reset_reason(0x3) |
-                     ENA_FIELD_PREP(u32{0x1},
-                                    ENA_REGS_DEV_CTL_RESET_REASON_EXT_MASK,
-                                    ENA_REGS_DEV_CTL_RESET_REASON_EXT_SHIFT)));
+          reset_writes(f, reset_reason(0x3) |
+                              regs::dev_ctl::reset_reason_ext.prep(0x1)));
   }
 }
 
@@ -1041,21 +1021,21 @@ void test_ctrl_reset_failures() {
   for (bool readless : {false, true}) {
     {
       ctrl_fixture f(readless);
-      f.bar.at(ENA_REGS_DEV_STS_OFF) = 0;
-      CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == -EINVAL);
+      f.bar.at(regs::dev_sts_off) = 0;
+      CHECK(f.ctrl.reset(regs::reset_reason_types::normal) == -EINVAL);
       CHECK(f.bar.control_writes().empty());
     }
     {
       ctrl_fixture f(readless);
-      f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(0, 48, 6);
-      CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == -EINVAL);
+      f.bar.at(regs::caps_off) = caps_value(0, 48, 6);
+      CHECK(f.ctrl.reset(regs::reset_reason_types::normal) == -EINVAL);
       CHECK(f.bar.control_writes().empty());
     }
   }
   {
     ctrl_fixture f(true);
     f.bar.mode = fault::no_answer;
-    CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == -ETIME);
+    CHECK(f.ctrl.reset(regs::reset_reason_types::normal) == -ETIME);
     CHECK(f.bar.control_writes().empty());
   }
 
@@ -1068,12 +1048,12 @@ void test_ctrl_reset_failures() {
       f.bar.mode = fault::reset_never_starts;
 
       int rc = 0;
-      const auto took =
-          elapsed_ms([&] { rc = f.ctrl.reset(ENA_REGS_RESET_NORMAL); });
+      const auto took = elapsed_ms(
+          [&] { rc = f.ctrl.reset(regs::reset_reason_types::normal); });
       CHECK(rc == -ETIME);
       CHECK(lasted(took, reset_timeout));
       // The reset is not taken back.
-      auto expect = reset_writes(f, ENA_REGS_DEV_CTL_DEV_RESET_MASK);
+      auto expect = reset_writes(f, regs::dev_ctl::dev_reset.mask);
       expect.pop_back();
       CHECK(f.bar.control_writes() == expect);
     }
@@ -1082,12 +1062,12 @@ void test_ctrl_reset_failures() {
       f.bar.mode = fault::reset_never_ends;
 
       int rc = 0;
-      const auto took =
-          elapsed_ms([&] { rc = f.ctrl.reset(ENA_REGS_RESET_NORMAL); });
+      const auto took = elapsed_ms(
+          [&] { rc = f.ctrl.reset(regs::reset_reason_types::normal); });
       CHECK(rc == -ETIME);
       CHECK(lasted(took, reset_timeout));
       CHECK(f.bar.control_writes() ==
-            reset_writes(f, ENA_REGS_DEV_CTL_DEV_RESET_MASK));
+            reset_writes(f, regs::dev_ctl::dev_reset.mask));
     }
   }
 }
@@ -1095,19 +1075,19 @@ void test_ctrl_reset_failures() {
 void test_ctrl_version() {
   section("controller: the controller version has to be 0.0.1 or newer "
           "(logs an error)");
-  constexpr u32 impl_id = 0x5a << ENA_REGS_CONTROLLER_VERSION_IMPL_ID_SHIFT;
+  constexpr u32 impl_id = regs::controller_version::impl_id.prep(0x5a);
 
   for (bool readless : {false, true}) {
     ctrl_fixture f(readless);
-    f.bar.at(ENA_REGS_VERSION_OFF) = 0x0001'0002;
+    f.bar.at(regs::version_off) = 0x0001'0002;
 
     // The implementation id is no part of the version.
-    f.bar.at(ENA_REGS_CONTROLLER_VERSION_OFF) = impl_id;
+    f.bar.at(regs::controller_version_off) = impl_id;
     CHECK(f.ctrl.check_version() == -EOPNOTSUPP);
-    f.bar.at(ENA_REGS_CONTROLLER_VERSION_OFF) = impl_id | 1;
+    f.bar.at(regs::controller_version_off) = impl_id | 1;
     CHECK(f.ctrl.check_version() == 0);
-    f.bar.at(ENA_REGS_CONTROLLER_VERSION_OFF) =
-        1 << ENA_REGS_CONTROLLER_VERSION_MAJOR_VERSION_SHIFT;
+    f.bar.at(regs::controller_version_off) =
+        regs::controller_version::major_version.prep(1);
     CHECK(f.ctrl.check_version() == 0);
     CHECK(f.bar.control_writes().empty());
   }
@@ -1118,12 +1098,12 @@ void test_ctrl_dma_width() {
   ctrl_fixture f(true);
 
   for (u32 width : {31u, 49u}) {
-    f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, width, 6);
+    f.bar.at(regs::caps_off) = caps_value(2, width, 6);
     CHECK(f.ctrl.read_dma_width() == -EINVAL);
     CHECK(f.ctrl.dma_addr_bits() == 0);
   }
   for (u32 width : {32u, 48u}) {
-    f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, width, 6);
+    f.bar.at(regs::caps_off) = caps_value(2, width, 6);
     CHECK(f.ctrl.read_dma_width() == 0);
     CHECK(f.ctrl.dma_addr_bits() == width);
   }
