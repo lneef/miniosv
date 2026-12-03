@@ -43,6 +43,13 @@ inline void store_barrier()
     asm volatile ("dmb oshst" ::: "memory");
 }
 
+// Loads and stores before it are complete ahead of the loads and stores after
+// it, also those to a device (Linux's mb()).
+inline void full_barrier()
+{
+    asm volatile ("dsb sy" ::: "memory");
+}
+
 inline void irq_enable()
 {
     asm volatile ("msr daifclr, #2; isb; " ::: "memory");

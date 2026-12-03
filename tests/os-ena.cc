@@ -5,12 +5,20 @@
  * doorbells it is handed, so plain memory can stand in for the device: the
  * test plays the device's side of the rings and decodes what the driver wrote
  * with the descriptor definitions of the base driver.
+ *
+ * The controller in drivers/ena/ena_controller.hh takes the registers BAR as
+ * a template parameter. The test hands it one that plays the device: it
+ * answers read requests and runs the reset handshake.
  */
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <vector>
+
+#include <osv/clock.hh>
+#include <osv/mmu.hh>
 
 #include "drivers/ena/ena.hh"
 
@@ -708,9 +716,8 @@ void test_qp_irq() {
                   &probe, &probe.unmask_reg};
 
   // The unmask carries no delays and marks them as not updated.
-  constexpr u32 unmask =
-      ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK |
-      ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_MASK;
+  constexpr u32 unmask = ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK |
+                         ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_MASK;
 
   for (unsigned call = 1; call <= 2; call++) {
     probe.unmask_reg = 0;
@@ -721,11 +728,413 @@ void test_qp_irq() {
   }
 }
 
+// The registers BAR of a simulated device.
+struct test_bar {
+  enum class fault {
+    none,
+    no_answer,          // read requests stay unanswered
+    wrong_offset,       // the answer names another register
+    stale_id,           // the answer carries the id of the request before
+    reset_never_starts, // RESET_IN_PROGRESS is never set
+    reset_never_ends,   // RESET_IN_PROGRESS is never cleared
+  };
+  struct reg_write {
+    u32 offset;
+    u32 value;
+    bool operator==(const reg_write &) const = default;
+  };
+
+  static constexpr size_t size = 0x80;
+
+  std::array<u32, size / sizeof(u32)> regs{};
+  std::vector<reg_write> writes;
+  fault mode = fault::none;
+  unsigned direct_reads = 0;
+  unsigned read_requests = 0;
+  // Requests that found something else in the answer buffer than the id the
+  // driver marks it with.
+  unsigned unmarked_requests = 0;
+  u32 last_request = 0;
+
+  u32 &at(u64 offset) { return regs.at(offset / sizeof(u32)); }
+
+  u32 readl(u64 offset) {
+    ++direct_reads;
+    return at(offset);
+  }
+
+  void writel(u64 offset, u32 value) {
+    writes.push_back({u32(offset), value});
+
+    switch (offset) {
+    case ENA_REGS_MMIO_REG_READ_OFF:
+      ++read_requests;
+      last_request = value;
+      answer(value);
+      break;
+    case ENA_REGS_DEV_CTL_OFF:
+      if (value & ENA_REGS_DEV_CTL_DEV_RESET_MASK) {
+        // A reset makes the device forget the buffer for its answers.
+        at(ENA_REGS_MMIO_RESP_LO_OFF) = 0;
+        at(ENA_REGS_MMIO_RESP_HI_OFF) = 0;
+        if (mode != fault::reset_never_starts) {
+          at(ENA_REGS_DEV_STS_OFF) |= ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK;
+        }
+      } else if (mode != fault::reset_never_ends) {
+        at(ENA_REGS_DEV_STS_OFF) &= ~ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK;
+      }
+      break;
+    default:
+      at(offset) = value;
+    }
+  }
+
+  mmioaddr_t get_mmio() { return regs.data(); }
+
+  // What the driver wrote, without its read requests.
+  std::vector<reg_write> control_writes() const {
+    std::vector<reg_write> out;
+    for (const reg_write &w : writes) {
+      if (w.offset != ENA_REGS_MMIO_REG_READ_OFF) {
+        out.push_back(w);
+      }
+    }
+    return out;
+  }
+
+private:
+  void answer(u32 request) {
+    const u64 addr = u64(at(ENA_REGS_MMIO_RESP_HI_OFF)) << 32 |
+                     at(ENA_REGS_MMIO_RESP_LO_OFF);
+    if (!addr) {
+      return;
+    }
+
+    auto *resp = mmu::phys_cast<ena_admin_ena_mmio_req_read_less_resp>(addr);
+    const u16 id = request & ENA_REGS_MMIO_REG_READ_REQ_ID_MASK;
+    const u16 offset = request >> ENA_REGS_MMIO_REG_READ_REG_OFF_SHIFT;
+
+    // The driver has to mark the buffer before the device has the request.
+    if (resp->req_id != u16(id + 0xDEAD)) {
+      ++unmarked_requests;
+    }
+    if (mode == fault::no_answer) {
+      return;
+    }
+
+    resp->reg_val = at(offset);
+    resp->reg_off = mode == fault::wrong_offset ? offset + 4 : offset;
+    // The id tells the driver that the answer is complete.
+    resp->req_id = mode == fault::stale_id ? id - 1 : id;
+  }
+};
+static_assert(ena::register_bar<test_bar>);
+
+using test_controller = ena::basic_controller<test_bar>;
+using fault = test_bar::fault;
+using reg_write = test_bar::reg_write;
+
+constexpr u32 caps_value(u32 reset_timeout, u32 dma_width, u32 admin_timeout) {
+  return ENA_FIELD_PREP(reset_timeout, ENA_REGS_CAPS_RESET_TIMEOUT_MASK,
+                        ENA_REGS_CAPS_RESET_TIMEOUT_SHIFT) |
+         ENA_FIELD_PREP(dma_width, ENA_REGS_CAPS_DMA_ADDR_WIDTH_MASK,
+                        ENA_REGS_CAPS_DMA_ADDR_WIDTH_SHIFT) |
+         ENA_FIELD_PREP(admin_timeout, ENA_REGS_CAPS_ADMIN_CMD_TO_MASK,
+                        ENA_REGS_CAPS_ADMIN_CMD_TO_SHIFT);
+}
+
+// A ready device behind a controller. The reset timeout of 2 is 200 ms.
+struct ctrl_fixture {
+  test_bar bar;
+  test_controller ctrl;
+  bool readless;
+  bool ready;
+  u32 resp_lo = 0;
+  u32 resp_hi = 0;
+
+  explicit ctrl_fixture(bool readless) : readless(readless) {
+    bar.at(ENA_REGS_DEV_STS_OFF) = ENA_REGS_DEV_STS_READY_MASK;
+    bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, 48, 6);
+
+    ready = ctrl.init(bar, readless) == 0;
+    CHECK(ready);
+    // The buffer for the answers is handed over in both read modes.
+    CHECK(bar.writes.size() == 2);
+    if (bar.writes.size() == 2) {
+      CHECK(bar.writes[0].offset == ENA_REGS_MMIO_RESP_LO_OFF);
+      CHECK(bar.writes[1].offset == ENA_REGS_MMIO_RESP_HI_OFF);
+      resp_lo = bar.writes[0].value;
+      resp_hi = bar.writes[1].value;
+    }
+    CHECK(resp_lo || resp_hi);
+    bar.writes.clear();
+  }
+
+  ~ctrl_fixture() {
+    // A readless device is only read by requests, each with a marked buffer.
+    CHECK(!readless || bar.direct_reads == 0);
+    CHECK(bar.unmarked_requests == 0);
+    if (!ready) {
+      return;
+    }
+    bar.writes.clear();
+    ctrl.destroy();
+    CHECK((bar.writes == std::vector<reg_write>{
+                             {ENA_REGS_MMIO_RESP_LO_OFF, 0},
+                             {ENA_REGS_MMIO_RESP_HI_OFF, 0},
+                         }));
+  }
+};
+
+template <class F> std::chrono::milliseconds elapsed_ms(F &&f) {
+  const auto start = osv::clock::uptime::now();
+  f();
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      osv::clock::uptime::now() - start);
+}
+
+// A wait that has to last `expect` did, and did not last much longer.
+bool lasted(std::chrono::milliseconds took, std::chrono::milliseconds expect) {
+  return took >= expect && took < expect + std::chrono::milliseconds(300);
+}
+
+void test_ctrl_read() {
+  section("controller: a register is read directly or by a read request");
+  {
+    ctrl_fixture f(false);
+    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
+    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == 0x1234'5678);
+    CHECK(f.bar.direct_reads == 1);
+    CHECK(f.bar.read_requests == 0);
+    CHECK(f.bar.writes.empty());
+  }
+  {
+    ctrl_fixture f(true);
+    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
+    f.bar.at(ENA_REGS_AENQ_CAPS_OFF) = 0x0bad'cafe;
+
+    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == 0x1234'5678);
+    const u32 first = f.bar.last_request;
+    CHECK(f.ctrl.read(ENA_REGS_AENQ_CAPS_OFF) == 0x0bad'cafe);
+    const u32 second = f.bar.last_request;
+
+    CHECK(f.bar.direct_reads == 0);
+    CHECK(f.bar.read_requests == 2);
+    // A request names the register and carries the next id.
+    CHECK(first >> ENA_REGS_MMIO_REG_READ_REG_OFF_SHIFT ==
+          ENA_REGS_VERSION_OFF);
+    CHECK(second >> ENA_REGS_MMIO_REG_READ_REG_OFF_SHIFT ==
+          ENA_REGS_AENQ_CAPS_OFF);
+    CHECK((second & ENA_REGS_MMIO_REG_READ_REQ_ID_MASK) ==
+          (first & ENA_REGS_MMIO_REG_READ_REQ_ID_MASK) + 1);
+    CHECK(f.bar.control_writes().empty());
+  }
+  {
+    ctrl_fixture f(true);
+    CHECK(f.ctrl.reg(ENA_REGS_AQ_DB_OFF) == &f.bar.at(ENA_REGS_AQ_DB_OFF));
+    f.ctrl.write(ENA_REGS_INTR_MASK_OFF, 1);
+    CHECK(f.bar.at(ENA_REGS_INTR_MASK_OFF) == 1);
+  }
+}
+
+void test_ctrl_read_failures() {
+  section("controller: a read request without a valid answer fails "
+          "(logs errors)");
+  for (fault mode : {fault::no_answer, fault::stale_id}) {
+    ctrl_fixture f(true);
+    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
+    f.bar.mode = mode;
+
+    u32 value = 0;
+    const auto took =
+        elapsed_ms([&] { value = f.ctrl.read(ENA_REGS_VERSION_OFF); });
+    CHECK(value == test_controller::read_failed);
+    CHECK(lasted(took, test_controller::read_timeout));
+
+    // The failed read is not in the way of the next one.
+    f.bar.mode = fault::none;
+    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == 0x1234'5678);
+  }
+  {
+    ctrl_fixture f(true);
+    f.bar.at(ENA_REGS_VERSION_OFF) = 0x1234'5678;
+    f.bar.mode = fault::wrong_offset;
+    CHECK(f.ctrl.read(ENA_REGS_VERSION_OFF) == test_controller::read_failed);
+  }
+}
+
+constexpr u32 reset_reason(u32 reason) {
+  return ENA_REGS_DEV_CTL_DEV_RESET_MASK |
+         ENA_FIELD_PREP(reason, ENA_REGS_DEV_CTL_RESET_REASON_MASK,
+                        ENA_REGS_DEV_CTL_RESET_REASON_SHIFT);
+}
+
+// The registers a reset that succeeds writes, in their order.
+std::vector<reg_write> reset_writes(const ctrl_fixture &f, u32 ctl) {
+  return {
+      {ENA_REGS_DEV_CTL_OFF, ctl},
+      {ENA_REGS_MMIO_RESP_LO_OFF, f.resp_lo},
+      {ENA_REGS_MMIO_RESP_HI_OFF, f.resp_hi},
+      {ENA_REGS_DEV_CTL_OFF, 0},
+  };
+}
+
+void test_ctrl_reset() {
+  section("controller: reset writes the reason, the answer buffer, then 0");
+  for (bool readless : {false, true}) {
+    ctrl_fixture f(readless);
+
+    // The device forgets the answer buffer in the reset: with read requests
+    // the reset only gets through if the buffer is written again before the
+    // first poll of the status.
+    CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == 0);
+    CHECK(f.bar.control_writes() ==
+          reset_writes(f, ENA_REGS_DEV_CTL_DEV_RESET_MASK));
+    CHECK(f.ctrl.admin_timeout() == std::chrono::milliseconds(600));
+    CHECK(!(f.bar.at(ENA_REGS_DEV_STS_OFF) &
+            ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK));
+  }
+  {
+    ctrl_fixture f(true);
+    f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, 48, 0);
+    CHECK(f.ctrl.reset(ENA_REGS_RESET_SHUTDOWN) == 0);
+    CHECK(f.bar.control_writes() ==
+          reset_writes(f, reset_reason(ENA_REGS_RESET_SHUTDOWN)));
+    // A device that names no admin timeout gets the default.
+    CHECK(f.ctrl.admin_timeout() == std::chrono::seconds(3));
+  }
+
+  section("controller: a reason past the low four bits needs the capability");
+  static_assert(ENA_REGS_RESET_DEVICE_REQUEST == 0x13);
+  {
+    ctrl_fixture f(true);
+    CHECK(f.ctrl.reset(ENA_REGS_RESET_DEVICE_REQUEST) == 0);
+    CHECK(f.bar.control_writes() ==
+          reset_writes(f, reset_reason(ENA_REGS_RESET_GENERIC)));
+  }
+  {
+    ctrl_fixture f(true);
+    ena_admin_device_attr_feature_desc attr{};
+    attr.capabilities = BIT(ENA_ADMIN_EXTENDED_RESET_REASONS);
+    attr.supported_features = BIT(ENA_ADMIN_LLQ);
+
+    CHECK(!f.ctrl.has_cap(ENA_ADMIN_EXTENDED_RESET_REASONS));
+    CHECK(!f.ctrl.supports(ENA_ADMIN_LLQ));
+    f.ctrl.set_attributes(attr);
+    CHECK(f.ctrl.has_cap(ENA_ADMIN_EXTENDED_RESET_REASONS));
+    CHECK(!f.ctrl.has_cap(ENA_ADMIN_ENI_STATS));
+    CHECK(f.ctrl.supports(ENA_ADMIN_LLQ));
+
+    CHECK(f.ctrl.reset(ENA_REGS_RESET_DEVICE_REQUEST) == 0);
+    CHECK(f.bar.control_writes() ==
+          reset_writes(
+              f, reset_reason(0x3) |
+                     ENA_FIELD_PREP(u32{0x1},
+                                    ENA_REGS_DEV_CTL_RESET_REASON_EXT_MASK,
+                                    ENA_REGS_DEV_CTL_RESET_REASON_EXT_SHIFT)));
+  }
+}
+
+void test_ctrl_reset_failures() {
+  section("controller: no reset of a device that is not ready or names no "
+          "timeout (logs errors)");
+  for (bool readless : {false, true}) {
+    {
+      ctrl_fixture f(readless);
+      f.bar.at(ENA_REGS_DEV_STS_OFF) = 0;
+      CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == -EINVAL);
+      CHECK(f.bar.control_writes().empty());
+    }
+    {
+      ctrl_fixture f(readless);
+      f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(0, 48, 6);
+      CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == -EINVAL);
+      CHECK(f.bar.control_writes().empty());
+    }
+  }
+  {
+    ctrl_fixture f(true);
+    f.bar.mode = fault::no_answer;
+    CHECK(f.ctrl.reset(ENA_REGS_RESET_NORMAL) == -ETIME);
+    CHECK(f.bar.control_writes().empty());
+  }
+
+  section("controller: reset gives up after the device's reset timeout "
+          "(logs errors)");
+  constexpr std::chrono::milliseconds reset_timeout{200};
+  for (bool readless : {false, true}) {
+    {
+      ctrl_fixture f(readless);
+      f.bar.mode = fault::reset_never_starts;
+
+      int rc = 0;
+      const auto took =
+          elapsed_ms([&] { rc = f.ctrl.reset(ENA_REGS_RESET_NORMAL); });
+      CHECK(rc == -ETIME);
+      CHECK(lasted(took, reset_timeout));
+      // The reset is not taken back.
+      auto expect = reset_writes(f, ENA_REGS_DEV_CTL_DEV_RESET_MASK);
+      expect.pop_back();
+      CHECK(f.bar.control_writes() == expect);
+    }
+    {
+      ctrl_fixture f(readless);
+      f.bar.mode = fault::reset_never_ends;
+
+      int rc = 0;
+      const auto took =
+          elapsed_ms([&] { rc = f.ctrl.reset(ENA_REGS_RESET_NORMAL); });
+      CHECK(rc == -ETIME);
+      CHECK(lasted(took, reset_timeout));
+      CHECK(f.bar.control_writes() ==
+            reset_writes(f, ENA_REGS_DEV_CTL_DEV_RESET_MASK));
+    }
+  }
+}
+
+void test_ctrl_version() {
+  section("controller: the controller version has to be 0.0.1 or newer "
+          "(logs an error)");
+  constexpr u32 impl_id = 0x5a << ENA_REGS_CONTROLLER_VERSION_IMPL_ID_SHIFT;
+
+  for (bool readless : {false, true}) {
+    ctrl_fixture f(readless);
+    f.bar.at(ENA_REGS_VERSION_OFF) = 0x0001'0002;
+
+    // The implementation id is no part of the version.
+    f.bar.at(ENA_REGS_CONTROLLER_VERSION_OFF) = impl_id;
+    CHECK(f.ctrl.check_version() == -EOPNOTSUPP);
+    f.bar.at(ENA_REGS_CONTROLLER_VERSION_OFF) = impl_id | 1;
+    CHECK(f.ctrl.check_version() == 0);
+    f.bar.at(ENA_REGS_CONTROLLER_VERSION_OFF) =
+        1 << ENA_REGS_CONTROLLER_VERSION_MAJOR_VERSION_SHIFT;
+    CHECK(f.ctrl.check_version() == 0);
+    CHECK(f.bar.control_writes().empty());
+  }
+}
+
+void test_ctrl_dma_width() {
+  section("controller: DMA address widths of 32 to 48 bits (logs errors)");
+  ctrl_fixture f(true);
+
+  for (u32 width : {31u, 49u}) {
+    f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, width, 6);
+    CHECK(f.ctrl.read_dma_width() == -EINVAL);
+    CHECK(f.ctrl.dma_addr_bits() == 0);
+  }
+  for (u32 width : {32u, 48u}) {
+    f.bar.at(ENA_REGS_CAPS_OFF) = caps_value(2, width, 6);
+    CHECK(f.ctrl.read_dma_width() == 0);
+    CHECK(f.ctrl.dma_addr_bits() == width);
+  }
+  CHECK(f.bar.control_writes().empty());
+}
+
 } // namespace
 
 int os_ena_main() {
-  printf("ENA work request path test (simulated device)\n");
-  printf("=============================================\n");
+  printf("ENA work request path and controller test (simulated device)\n");
+  printf("============================================================\n");
 
   test_send_layout();
   test_send_meta();
@@ -736,6 +1145,12 @@ int os_ena_main() {
   test_send_sgl_laps();
   test_recv();
   test_qp_irq();
+  test_ctrl_read();
+  test_ctrl_read_failures();
+  test_ctrl_reset();
+  test_ctrl_reset_failures();
+  test_ctrl_version();
+  test_ctrl_dma_width();
 
   printf("\nran %d checks, %d failure(s)\n", g_checks, g_fails);
   if (g_fails == 0) {

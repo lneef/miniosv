@@ -8,7 +8,7 @@
 
 #include <concepts>
 
-#include "base/ena_com.h"
+#include "ena_controller.hh"
 #include "ena_dma.hh"
 
 namespace ena {
@@ -17,9 +17,8 @@ class aenq {
 public:
   static constexpr u16 depth = 16;
 
-  // Allocates the ring and hands it to the device. To be called after the
-  // admin queue is set up and before its first command.
-  int init(ena_com_dev &dev);
+  // Allocates the ring and hands it to the device.
+  int init(controller &dev);
 
   // Frees the ring. The device must not write events any more.
   void destroy();
@@ -27,8 +26,7 @@ public:
   // Offers all entries to the device. Events arrive from here on.
   void enable();
 
-  // Hands the events the device has written since the last call to `handle`,
-  // in the order they were written.
+  // Hands the events written since the last call to `handle`, oldest first.
   template <std::invocable<const ena_admin_aenq_entry &> F>
   void poll(F &&handle) {
     bool any = false;

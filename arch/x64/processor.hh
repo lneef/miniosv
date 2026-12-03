@@ -343,6 +343,8 @@ inline void load_barrier() { asm volatile("" ::: "memory"); }
 
 inline void store_barrier() { asm volatile("" ::: "memory"); }
 
+inline void full_barrier() { mfence(); }
+
 inline bool rdrand(u64 *dest) {
   unsigned char ok;
   asm volatile("rdrand %0; setc %1" : "=r"(*dest), "=qm"(ok) : : "cc");

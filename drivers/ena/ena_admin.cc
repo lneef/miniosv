@@ -4,9 +4,11 @@
  */
 
 #include <bit>
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 
+#include <osv/clock.hh>
 #include <osv/debug.h>
 
 #include "processor.hh"
@@ -23,7 +25,7 @@ static_assert(std::has_single_bit(admin_queue::depth));
 static_assert(admin_queue::depth - 1 <=
               ENA_ADMIN_AQ_COMMON_DESC_COMMAND_ID_MASK);
 
-/* The bit of the admin interrupt in ENA_REGS_INTR_MASK. */
+// The bit of the admin interrupt in ENA_REGS_INTR_MASK.
 constexpr u32 admin_irq_mask = 1;
 
 constexpr u32 aq_caps =
@@ -40,41 +42,37 @@ constexpr u32 acq_caps =
                    ENA_REGS_ACQ_CAPS_ACQ_ENTRY_SIZE_MASK,
                    ENA_REGS_ACQ_CAPS_ACQ_ENTRY_SIZE_SHIFT);
 
-volatile u32 *reg(const ena_com_dev &dev, u32 offset) {
-  return reinterpret_cast<volatile u32 *>(dev.reg_bar + offset);
-}
-
 constexpr int status_to_errno(u8 comp_status) {
   switch (comp_status) {
   case ENA_ADMIN_SUCCESS:
-    return ENA_COM_OK;
+    return 0;
   case ENA_ADMIN_RESOURCE_ALLOCATION_FAILURE:
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
   case ENA_ADMIN_UNSUPPORTED_OPCODE:
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
   case ENA_ADMIN_BAD_OPCODE:
   case ENA_ADMIN_MALFORMED_REQUEST:
   case ENA_ADMIN_ILLEGAL_PARAMETER:
   case ENA_ADMIN_UNKNOWN_ERROR:
-    return ENA_COM_INVAL;
+    return -EINVAL;
   case ENA_ADMIN_RESOURCE_BUSY:
-    return ENA_COM_TRY_AGAIN;
+    return -EAGAIN;
   }
-  return ENA_COM_INVAL;
+  return -EINVAL;
 }
 
 } // namespace
 
-int admin_queue::init(ena_com_dev &dev) {
-  const u32 dev_sts = ena_com_reg_bar_read32(&dev, ENA_REGS_DEV_STS_OFF);
+int admin_queue::init(controller &dev) {
+  const u32 dev_sts = dev.read(ENA_REGS_DEV_STS_OFF);
 
-  if (dev_sts == ENA_MMIO_READ_TIMEOUT) {
+  if (dev_sts == controller::read_failed) {
     ena_e("Reg read timeout occurred");
-    return ENA_COM_TIMER_EXPIRED;
+    return -ETIME;
   }
   if (!(dev_sts & ENA_REGS_DEV_STS_READY_MASK)) {
     ena_e("Device isn't ready, abort com init");
-    return ENA_COM_NO_DEVICE;
+    return -ENODEV;
   }
 
   _sq = dma_buf(depth * sizeof(ena_admin_aq_entry));
@@ -82,32 +80,29 @@ int admin_queue::init(ena_com_dev &dev) {
   if (!_sq || !_cq) {
     ena_e("Cannot allocate the admin queue");
     destroy();
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
   }
 
   std::lock_guard guard(_lock);
 
   _dev = &dev;
-  _sq_db = reg(dev, ENA_REGS_AQ_DB_OFF);
+  _sq_db = dev.reg(ENA_REGS_AQ_DB_OFF);
   _sq_tail = 0;
   _sq_phase = 1;
   _cq_head = 0;
   _cq_phase = 1;
   _next_id = 0;
   _outstanding = 0;
-  _timeout_us = dev.admin_timeout_us;
+  _timeout = dev.admin_timeout();
   _contexts = {};
 
-  ena_shim_write32(lower_32_bits(_sq.phys()),
-                   reg(dev, ENA_REGS_AQ_BASE_LO_OFF));
-  ena_shim_write32(upper_32_bits(_sq.phys()),
-                   reg(dev, ENA_REGS_AQ_BASE_HI_OFF));
-  ena_shim_write32(lower_32_bits(_cq.phys()),
-                   reg(dev, ENA_REGS_ACQ_BASE_LO_OFF));
-  ena_shim_write32(upper_32_bits(_cq.phys()),
-                   reg(dev, ENA_REGS_ACQ_BASE_HI_OFF));
-  ena_shim_write32(aq_caps, reg(dev, ENA_REGS_AQ_CAPS_OFF));
-  ena_shim_write32(acq_caps, reg(dev, ENA_REGS_ACQ_CAPS_OFF));
+  // The device takes the rings only after a reset (controller::reset()).
+  dev.write(ENA_REGS_AQ_BASE_LO_OFF, lower_32_bits(_sq.phys()));
+  dev.write(ENA_REGS_AQ_BASE_HI_OFF, upper_32_bits(_sq.phys()));
+  dev.write(ENA_REGS_ACQ_BASE_LO_OFF, lower_32_bits(_cq.phys()));
+  dev.write(ENA_REGS_ACQ_BASE_HI_OFF, upper_32_bits(_cq.phys()));
+  dev.write(ENA_REGS_AQ_CAPS_OFF, aq_caps);
+  dev.write(ENA_REGS_ACQ_CAPS_OFF, acq_caps);
 
   _running = true;
   return 0;
@@ -116,6 +111,9 @@ int admin_queue::init(ena_com_dev &dev) {
 void admin_queue::destroy() {
   std::lock_guard guard(_lock);
 
+  // The rings are freed: no command may be waiting for its completion (stop()
+  // sees to that if other threads run commands), and the device must not
+  // write completions any more.
   _running = false;
   _sq.reset();
   _cq.reset();
@@ -131,7 +129,7 @@ void admin_queue::stop() {
       ctx.status = cmd_status::aborted;
   }
 
-  /* Every waiting command sees the abort with its next poll. */
+  // Every waiting command sees the abort with its next poll.
   for (u32 polls = 0;; polls++) {
     {
       std::lock_guard guard(_lock);
@@ -139,13 +137,12 @@ void admin_queue::stop() {
       if (!_outstanding)
         return;
     }
-    ena_delay_exponential_backoff_us(polls, _dev->ena_min_poll_delay_us);
+    poll_backoff(polls);
   }
 }
 
 void admin_queue::mask_irq(bool mask) {
-  ena_shim_write32(mask ? admin_irq_mask : 0,
-                   reg(*_dev, ENA_REGS_INTR_MASK_OFF));
+  _dev->write(ENA_REGS_INTR_MASK_OFF, mask ? admin_irq_mask : 0);
 }
 
 int admin_queue::exec(const void *cmd, size_t cmd_size, void *resp,
@@ -159,7 +156,7 @@ int admin_queue::exec(const void *cmd, size_t cmd_size, void *resp,
     rc = submit(cmd, cmd_size, resp, resp_size, ctx);
   }
   if (rc) {
-    if (rc != ENA_COM_NO_DEVICE)
+    if (rc != -ENODEV)
       ena_e("Failed to submit command [%d]", rc);
     return rc;
   }
@@ -167,26 +164,27 @@ int admin_queue::exec(const void *cmd, size_t cmd_size, void *resp,
   return wait(*ctx);
 }
 
-/* Called with _lock held. Commands are not queued up and an id is not reused
- * before its command has finished: a full queue, or a next id whose command
- * still waits, stops the queue.
- */
+// Hands a command to the device. Called with _lock held.
 int admin_queue::submit(const void *cmd, size_t cmd_size, void *resp,
                         size_t resp_size, context *&ctx) {
   if (!_running)
-    return ENA_COM_NO_DEVICE;
+    return -ENODEV;
 
+  // Commands are not queued up: a full queue stops the queue.
   if (_outstanding >= depth) {
     _running = false;
-    return ENA_COM_NO_SPACE;
+    return -ENOSPC;
   }
 
   const u16 id = _next_id;
 
+  // An id is not reused before its command has finished: a next id whose
+  // command still waits stops the queue. The device's completion status can
+  // map to -EINVAL as well (wait()), but the queue keeps running then.
   if (_contexts[id].occupied) {
     ena_e("Completion context is occupied");
     _running = false;
-    return ENA_COM_INVAL;
+    return -EINVAL;
   }
 
   ctx = &_contexts[id];
@@ -196,7 +194,7 @@ int admin_queue::submit(const void *cmd, size_t cmd_size, void *resp,
           .occupied = true};
   _outstanding++;
 
-  /* The device gets a whole entry: the command, zeroes behind it. */
+  // The device gets a whole entry: the command, zeroes behind it.
   ena_admin_aq_entry entry = {};
 
   memcpy(&entry, cmd, cmd_size);
@@ -210,17 +208,15 @@ int admin_queue::submit(const void *cmd, size_t cmd_size, void *resp,
   if ((++_sq_tail & (depth - 1)) == 0)
     _sq_phase ^= 1;
 
-  /* ena_shim_write32() keeps the store of the entry ahead of the doorbell. */
-  ena_shim_write32(_sq_tail, _sq_db);
+  // The device reads the entry as soon as it has the doorbell.
+  processor::store_barrier();
+  *_sq_db = _sq_tail;
   return 0;
 }
 
-/* Polls until the command has its completion, was aborted or timed out, and
- * gives its context back. The queue is not touched after that: stop() returns
- * once the last context is back, and the queue may be gone then.
- */
+// Polls until the command has its completion, was aborted or timed out.
 int admin_queue::wait(context &ctx) {
-  const u64 deadline = ena_shim_uptime_us() + _timeout_us;
+  const auto deadline = osv::clock::uptime::now() + _timeout;
   cmd_status status;
   u8 comp_status;
   bool running;
@@ -238,19 +234,22 @@ int admin_queue::wait(context &ctx) {
         release(ctx);
         break;
       }
-      if (deadline < ena_shim_uptime_us()) {
+      if (deadline < osv::clock::uptime::now()) {
         ena_e("Wait for completion (polling) timeout");
         _running = false;
         release(ctx);
-        return ENA_COM_TIMER_EXPIRED;
+        return -ETIME;
       }
     }
-    ena_delay_exponential_backoff_us(polls, _dev->ena_min_poll_delay_us);
+    poll_backoff(polls);
   }
 
+  // The command has given its context back. The queue is not touched after
+  // that: stop() returns once the last context is back, and the queue may be
+  // gone then.
   if (status == cmd_status::aborted) {
     ena_e("Command was aborted");
-    return ENA_COM_NO_DEVICE;
+    return -ENODEV;
   }
 
   const int rc = status_to_errno(comp_status);
@@ -262,9 +261,7 @@ int admin_queue::wait(context &ctx) {
   return rc;
 }
 
-/* Called with _lock held: hands the completions the device has written to
- * the commands that wait for them.
- */
+// Hands new completions to the waiting commands. Called with _lock held.
 void admin_queue::reap() {
   const ena_admin_acq_entry *ring = _cq.as<ena_admin_acq_entry>();
 
@@ -276,9 +273,8 @@ void admin_queue::reap() {
     if ((flags & ENA_ADMIN_ACQ_COMMON_DESC_PHASE_MASK) != _cq_phase)
       return;
 
-    /* The device writes the phase bit last, so the rest of the completion
-     * may only be read after the bit was seen.
-     */
+    // The device writes the phase bit last, so the rest of the completion
+    // may only be read after the bit was seen.
     processor::load_barrier();
     complete(*cqe);
 
@@ -316,16 +312,18 @@ void admin_queue::release(context &ctx) {
 template <class Cmd, class Resp>
 int admin_queue::feature(ena_admin_aq_opcode opcode, ena_admin_aq_feature_id id,
                          Cmd &cmd, Resp &resp, dma_addr_t addr, u32 len) {
-  /* The device attributes are what tells which other features there are. */
-  if (id != ENA_ADMIN_DEVICE_ATTRIBUTES &&
-      !(_dev->supported_features & BIT(id)))
-    return ENA_COM_UNSUPPORTED;
+  // A feature the device does not list is not asked for. The device
+  // attributes are what tells which other features there are.
+  if (id != ENA_ADMIN_DEVICE_ATTRIBUTES && !_dev->supports(id))
+    return -EOPNOTSUPP;
 
   cmd.aq_common_descriptor.opcode = opcode;
   cmd.aq_common_descriptor.flags =
       len ? ENA_ADMIN_AQ_COMMON_DESC_CTRL_DATA_INDIRECT_MASK : 0;
   cmd.feat_common.feature_id = id;
   cmd.control_buffer = {};
+  // With `len` the device writes the feature's data to `addr` (GET_FEATURE)
+  // or reads further data there (SET_FEATURE).
   if (len) {
     cmd.control_buffer.length = len;
 
@@ -358,9 +356,9 @@ int admin_queue::set_feature(ena_admin_aq_feature_id id,
 }
 
 int admin_queue::set_mem_addr(ena_common_mem_addr &dst, dma_addr_t addr) const {
-  if ((addr & GENMASK_ULL(_dev->dma_addr_bits - 1, 0)) != addr) {
+  if ((addr & GENMASK_ULL(_dev->dma_addr_bits() - 1, 0)) != addr) {
     ena_e("DMA address has more bits than the device supports");
-    return ENA_COM_INVAL;
+    return -EINVAL;
   }
 
   dst.mem_addr_low = lower_32_bits(addr);

@@ -23,36 +23,40 @@
 
 namespace {
 
-/* The version of the DPDK driver this one is derived from. */
+// The version of the DPDK driver this one is derived from.
 constexpr u32 drv_module_ver_major = 2;
 constexpr u32 drv_module_ver_minor = 11;
 constexpr u32 drv_module_ver_subminor = 0;
 
 constexpr const char *ena_host_version = "MiniOSv";
 
-/* max_wide_llq_depth of a device without the double-sized memory BAR. */
+// The host OS type the DPDK driver reports.
+constexpr u32 host_os_type = 3;
+
+// The device wants its completion rings aligned to a page.
+constexpr size_t cdesc_ring_alignment = 4096;
+
+// max_wide_llq_depth of a device without the double-sized memory BAR.
 constexpr u32 max_wide_llq_depth_unsupported = 0;
 
-/* More queue pairs than this are not used, whatever the device offers. */
+// More queue pairs than this are not used, whatever the device offers.
 constexpr u32 max_io_queue_pairs = 128;
 
-/* What a queue without an interrupt gets as its MSI-X entry, as in the DPDK
- * driver.
- */
+// The MSI-X entry of a queue without an interrupt, as in the DPDK driver.
 constexpr u32 msix_entry_none = std::numeric_limits<u32>::max();
 
-/* apic_driver::compose_msix() takes the destination as u8. */
+// apic_driver::compose_msix() takes the destination as u8.
 constexpr u32 max_msix_apic_id = std::numeric_limits<u8>::max();
 
-/* The layout of ENA_ADMIN_MAX_QUEUES_EXT this driver reads. */
+// The layout of ENA_ADMIN_MAX_QUEUES_EXT this driver reads.
 constexpr u8 max_queue_ext_version = 1;
 
-/* The device reads the host info as one page. */
+// The device reads the host info as one page.
 constexpr size_t host_info_size = 4096;
 
 constinit std::array<ena_adapter *, 32> ena_adapters{};
 
-/* What the probe reads from the device. */
+// What the probe reads from the device.
 struct ena_dev_features {
   struct ena_admin_queue_feature_desc max_queues;
   struct ena_admin_queue_ext_feature_desc max_queue_ext;
@@ -62,27 +66,22 @@ struct ena_dev_features {
   struct ena_admin_feature_llq_desc llq;
 };
 
-/* Zeroed memory for the data of one admin command. `virt` is NULL if the
- * allocation failed.
- */
+// Zeroed memory for the data of one admin command, `virt` NULL on failure.
 template <class T> struct ctrl_buf {
   explicit ctrl_buf(size_t count = 1)
-      : bytes(count * sizeof(T)),
-        virt(static_cast<T *>(
-            ena_shim_alloc_coherent(bytes, ENA_CACHE_LINE_SIZE, &phys))) {}
-  ~ctrl_buf() { ena_shim_free_coherent(virt); }
+      : bytes(count * sizeof(T)), virt(static_cast<T *>(ena::dma_alloc(
+                                      bytes, ena::cache_line_size, &phys))) {}
+  ~ctrl_buf() { ena::dma_free(virt); }
 
   ctrl_buf(const ctrl_buf &) = delete;
   ctrl_buf &operator=(const ctrl_buf &) = delete;
 
   u32 bytes;
-  dma_addr_t phys;
+  ena::dma_addr_t phys;
   T *virt;
 };
 
-/* Microsoft RSS verification key. The ENA HW interprets the key in reverse
- * byte order.
- */
+// The Microsoft RSS verification key as the device takes it.
 constexpr auto ena_rss_key = [] {
   std::array<u8, sizeof(ena_admin_feature_rss_flow_hash_control::key)> key = {
       0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67,
@@ -91,13 +90,12 @@ constexpr auto ena_rss_key = [] {
       0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
   };
 
+  // The ENA HW interprets the key in reverse byte order.
   std::ranges::reverse(key);
   return key;
 }();
 
-/* What the RSS hash is computed over: addresses and ports for TCP and UDP,
- * addresses for other IP traffic.
- */
+// What the RSS hash of a protocol is computed over.
 struct rss_hash_input {
   enum ena_admin_flow_hash_proto proto;
   u16 fields;
@@ -108,6 +106,7 @@ constexpr auto rss_hash_inputs = [] {
   constexpr u16 l3 = ENA_ADMIN_RSS_L3_SA | ENA_ADMIN_RSS_L3_DA;
   constexpr u16 l4 = l3 | ENA_ADMIN_RSS_L4_DP | ENA_ADMIN_RSS_L4_SP;
 
+  // Addresses and ports for TCP and UDP, addresses for other IP traffic.
   return std::to_array<rss_hash_input>({
       {ENA_ADMIN_RSS_TCP4, l4},
       {ENA_ADMIN_RSS_UDP4, l4},
@@ -120,13 +119,13 @@ constexpr auto rss_hash_inputs = [] {
   });
 }();
 
-/* The entries of the indirection table are 16-bit queue ids. */
+// The entries of the indirection table are 16-bit queue ids.
 constexpr u16 max_rss_table_log_size = 16;
 
-/* ena_admin_feature_rss_ind_table::inline_index when the whole table is set. */
+// ena_admin_feature_rss_ind_table::inline_index when the whole table is set.
 constexpr u32 rss_no_inline_entry = std::numeric_limits<u32>::max();
 
-/* Called by ena::poll_aenq() for every event the device has posted. */
+// Called by ena::poll_aenq() for every event the device has posted.
 void ena_handle_aenq_event(struct ena_adapter *adapter,
                            const struct ena_admin_aenq_entry &event) {
   switch (event.aenq_common_desc.group) {
@@ -169,7 +168,7 @@ void ena_config_host_info(struct ena_adapter *adapter) {
   host_info->ena_spec_version =
       (ENA_COMMON_SPEC_VERSION_MAJOR << ENA_REGS_VERSION_MAJOR_VERSION_SHIFT) |
       ENA_COMMON_SPEC_VERSION_MINOR;
-  host_info->os_type = ENA_ADMIN_OS_DPDK;
+  host_info->os_type = host_os_type;
   strlcpy((char *)host_info->kernel_ver_str, ena_host_version,
           sizeof(host_info->kernel_ver_str));
   strlcpy((char *)host_info->os_dist_str, ena_host_version,
@@ -184,9 +183,8 @@ void ena_config_host_info(struct ena_adapter *adapter) {
       ENA_ADMIN_HOST_INFO_RX_OFFSET_MASK |
       ENA_ADMIN_HOST_INFO_RSS_CONFIGURABLE_FUNCTION_KEY_MASK;
 
-  /* This runs before the device's features are read, so the command is not
-   * checked against them.
-   */
+  // This runs before the device's features are read, so the command is not
+  // checked against them.
   cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
   cmd.feat_common.feature_id = ENA_ADMIN_HOST_ATTR_CONFIG;
 
@@ -195,7 +193,7 @@ void ena_config_host_info(struct ena_adapter *adapter) {
   if (!rc)
     rc = adapter->admin.exec(cmd, resp);
   if (rc) {
-    if (rc == ENA_COM_UNSUPPORTED)
+    if (rc == -EOPNOTSUPP)
       ena_w("Cannot set host attributes");
     else
       ena_e("Cannot set host attributes");
@@ -204,12 +202,10 @@ void ena_config_host_info(struct ena_adapter *adapter) {
   }
 }
 
-/* Reads the device's attributes, which also tell the features it supports,
- * and the features the probe needs.
- */
+// Reads the device's attributes and the features the probe needs.
 int ena_get_dev_features(struct ena_adapter *adapter,
                          struct ena_dev_features *feat) {
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
+  ena::controller &ctrl = adapter->ctrl;
   ena::admin_queue &admin = adapter->admin;
   struct ena_admin_get_feat_resp resp;
   int rc;
@@ -219,17 +215,17 @@ int ena_get_dev_features(struct ena_adapter *adapter,
     return rc;
 
   feat->dev_attr = resp.u.dev_attr;
-  ena_dev->supported_features = resp.u.dev_attr.supported_features;
-  ena_dev->capabilities = resp.u.dev_attr.capabilities;
+  // The attributes also tell which features the device supports.
+  ctrl.set_attributes(resp.u.dev_attr);
 
-  if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
+  if (ctrl.supports(ENA_ADMIN_MAX_QUEUES_EXT)) {
     rc = admin.get_feature(ENA_ADMIN_MAX_QUEUES_EXT, resp,
                            max_queue_ext_version);
     if (rc)
       return rc;
 
     if (resp.u.max_queue_ext.version != max_queue_ext_version)
-      return ENA_COM_INVAL;
+      return -EINVAL;
 
     feat->max_queue_ext = resp.u.max_queue_ext;
   } else {
@@ -255,7 +251,7 @@ int ena_get_dev_features(struct ena_adapter *adapter,
   rc = admin.get_feature(ENA_ADMIN_LLQ, resp, ENA_ADMIN_LLQ_FEATURE_VERSION_1);
   if (!rc)
     feat->llq = resp.u.llq;
-  else if (rc == ENA_COM_UNSUPPORTED)
+  else if (rc == -EOPNOTSUPP)
     feat->llq = {};
   else
     return rc;
@@ -266,11 +262,10 @@ int ena_get_dev_features(struct ena_adapter *adapter,
 int ena_calc_io_queue_size(struct ena_adapter *adapter,
                            struct ena_dev_features *get_feat_ctx) {
   struct ena_admin_feature_llq_desc *dev = &get_feat_ctx->llq;
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
   u32 max_tx_queue_size;
   u32 max_rx_queue_size;
 
-  if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
+  if (adapter->ctrl.supports(ENA_ADMIN_MAX_QUEUES_EXT)) {
     struct ena_admin_queue_ext_feature_fields *max_queue_ext =
         &get_feat_ctx->max_queue_ext.max_queue_ext;
     max_rx_queue_size = std::min<u32>(max_queue_ext->max_rx_cq_depth,
@@ -299,29 +294,27 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
     }
   }
 
-  /* Round down to the nearest power of 2 */
+  // Round down to the nearest power of 2
   max_rx_queue_size = std::bit_floor(max_rx_queue_size);
   max_tx_queue_size = std::bit_floor(max_tx_queue_size);
 
   if (adapter->llq) {
     if (dev->max_wide_llq_depth == max_wide_llq_depth_unsupported) {
-      /* Devices that do not support the double-sized ENA memory BAR will
-       * report max_wide_llq_depth as 0. In such case, driver halves the
-       * queue depth when working in large llq policy.
-       */
+      // Devices that do not support the double-sized ENA memory BAR will
+      // report max_wide_llq_depth as 0. In such case, driver halves the
+      // queue depth when working in large llq policy.
       max_tx_queue_size >>= 1;
       ena_i("large LLQ policy requires limiting Tx queue size to %u entries",
             max_tx_queue_size);
     } else if (dev->max_wide_llq_depth < max_tx_queue_size) {
-      /* In case the queue depth that the driver calculated exceeds
-       * the maximal value that the device allows, it will be limited
-       * to that maximal value
-       */
+      // In case the queue depth that the driver calculated exceeds
+      // the maximal value that the device allows, it will be limited
+      // to that maximal value
       max_tx_queue_size = dev->max_wide_llq_depth;
     }
   }
 
-  if (unlikely(max_rx_queue_size == 0 || max_tx_queue_size == 0)) {
+  if (max_rx_queue_size == 0 || max_tx_queue_size == 0) {
     ena_e("Invalid queue size");
     return -EFAULT;
   }
@@ -333,70 +326,66 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
   return 0;
 }
 
-int ena_device_init(struct ena_adapter *adapter,
+int ena_device_init(struct ena_adapter *adapter, pci::bar &regs,
                     struct ena_dev_features *get_feat_ctx) {
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
+  ena::controller &ctrl = adapter->ctrl;
   pci::device *pdev = adapter->pci_dev;
   u32 aenq_groups;
-  int dma_width, rc;
+  int rc;
   bool readless_supported;
 
-  /* Initialize mmio registers */
-  rc = ena_com_mmio_reg_read_request_init(ena_dev);
+  // The PCI revision id tells whether the device can read its registers
+  // directly or only with the readless mechanism, as in the Linux driver.
+  readless_supported =
+      !(pdev->get_revision_id() & ena_mmio_disable_reg_read);
+
+  // Initialize mmio registers
+  rc = ctrl.init(regs, readless_supported);
   if (rc) {
     ena_e("Failed to init MMIO read less");
     return rc;
   }
 
-  /* The PCI revision id tells whether the device can read its registers
-   * directly or only with the readless mechanism, as in the Linux driver.
-   */
-  readless_supported =
-      !(pdev->get_revision_id() & ena_mmio_disable_reg_read);
-  ena_com_set_mmio_read_mode(ena_dev, readless_supported);
-
-  /* reset device */
-  rc = ena_com_dev_reset(ena_dev, ENA_REGS_RESET_NORMAL);
+  // reset device
+  rc = ctrl.reset(ENA_REGS_RESET_NORMAL);
   if (rc) {
     ena_e("Cannot reset device");
     goto err_mmio_read_less;
   }
 
-  /* check FW version */
-  rc = ena_com_validate_version(ena_dev);
+  // check FW version
+  rc = ctrl.check_version();
   if (rc) {
     ena_e("Device version is too low");
     goto err_mmio_read_less;
   }
 
-  dma_width = ena_com_get_dma_width(ena_dev);
-  if (unlikely(dma_width < 0)) {
-    ena_e("Invalid dma width value %d", dma_width);
-    rc = dma_width;
+  rc = ctrl.read_dma_width();
+  if (rc) {
+    ena_e("Invalid dma width value %d", rc);
     goto err_mmio_read_less;
   }
 
-  /* ENA device administration layer init */
-  rc = adapter->admin.init(*ena_dev);
+  // ENA device administration layer init
+  rc = adapter->admin.init(ctrl);
   if (rc) {
     ena_e("Cannot initialize ENA admin queue");
     goto err_mmio_read_less;
   }
 
-  rc = adapter->aenq.init(*ena_dev);
+  rc = adapter->aenq.init(ctrl);
   if (rc) {
     ena_e("Cannot initialize ENA event queue");
     goto err_admin_init;
   }
 
-  /* The admin queue is always polled. This also masks the admin interrupt,
-   * which the events share, so they are polled as well (ena::poll_aenq()).
-   */
+  // The admin queue is always polled. This also masks the admin interrupt,
+  // which the events share, so they are polled as well (ena::poll_aenq()).
   adapter->admin.mask_irq(true);
 
   ena_config_host_info(adapter);
 
-  /* Get Device Attributes and features */
+  // Get Device Attributes and features
   rc = ena_get_dev_features(adapter, get_feat_ctx);
   if (rc) {
     ena_e("Cannot get attribute for ENA device, rc: %d", rc);
@@ -419,36 +408,33 @@ err_admin_init:
   adapter->admin.destroy();
 
 err_mmio_read_less:
-  ena_com_mmio_reg_read_request_destroy(ena_dev);
+  ctrl.destroy();
 
   return rc;
 }
 
-/* Asks the device for the one LLQ entry layout post_send() writes
- * (ena_wr.hh): [meta desc][tx desc][pushed header] in 256 bytes, further tx
- * descs in entries of their own. There is no fallback, as nothing here could
- * use another layout or a Tx queue in host memory.
- */
+// Asks the device for the one LLQ entry layout post_send() writes.
 int ena_config_llq(struct ena_adapter *adapter, void *dev_mem_base,
                    const struct ena_admin_feature_llq_desc *llq) {
   static_assert(ena::llq_entry_size == 256);
   static_assert(ena::llq_descs_before_header == 2);
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
   struct ena_admin_set_feat_cmd cmd = {};
   struct ena_admin_set_feat_resp resp;
   int rc;
 
-  if (!(ena_dev->supported_features & BIT(ENA_ADMIN_LLQ)) ||
-      !llq->max_llq_num) {
+  if (!adapter->ctrl.supports(ENA_ADMIN_LLQ) || !llq->max_llq_num) {
     ena_w("LLQ is not supported");
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
   }
 
   if (dev_mem_base == nullptr) {
     ena_e("LLQ is advertised as supported, but device doesn't expose mem bar");
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
   }
 
+  // The layout (ena_wr.hh): [meta desc][tx desc][pushed header] in 256 bytes,
+  // further tx descs in entries of their own. There is no fallback, as
+  // nothing here could use another layout or a Tx queue in host memory.
   if (!(llq->header_location_ctrl_supported & ENA_ADMIN_INLINE_HEADER) ||
       !(llq->descriptors_stride_ctrl_supported &
         ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY) ||
@@ -461,12 +447,11 @@ int ena_config_llq(struct ena_adapter *adapter, void *dev_mem_base,
           llq->descriptors_stride_ctrl_supported,
           llq->entry_size_ctrl_supported,
           llq->desc_num_before_header_supported);
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
   }
 
-  /* The driver provides only the enabled feature values to the device,
-   * which in turn, checks if they are supported.
-   */
+  // The driver provides only the enabled feature values to the device,
+  // which in turn, checks if they are supported.
   cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
   cmd.feat_common.feature_id = ENA_ADMIN_LLQ;
 
@@ -481,7 +466,7 @@ int ena_config_llq(struct ena_adapter *adapter, void *dev_mem_base,
       BIT(ENA_ADMIN_DISABLE_META_CACHING) | BIT(ENA_ADMIN_LIMIT_TX_BURST);
 
   rc = adapter->admin.exec(cmd, resp);
-  if (unlikely(rc)) {
+  if (rc) {
     ena_e("Failed to set LLQ configurations: %d", rc);
     return rc;
   }
@@ -496,11 +481,10 @@ int ena_config_llq(struct ena_adapter *adapter, void *dev_mem_base,
 
 u32 ena_calc_max_io_queue_num(struct ena_adapter *adapter,
                               struct ena_dev_features *get_feat_ctx) {
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
   u32 io_tx_sq_num, io_tx_cq_num, io_rx_num, max_num_io_queues;
 
-  /* Regular queues capabilities */
-  if (ena_dev->supported_features & BIT(ENA_ADMIN_MAX_QUEUES_EXT)) {
+  // Regular queues capabilities
+  if (adapter->ctrl.supports(ENA_ADMIN_MAX_QUEUES_EXT)) {
     struct ena_admin_queue_ext_feature_fields *max_queue_ext =
         &get_feat_ctx->max_queue_ext.max_queue_ext;
     io_rx_num = std::min<u32>(max_queue_ext->max_rx_sq_num,
@@ -514,7 +498,7 @@ u32 ena_calc_max_io_queue_num(struct ena_adapter *adapter,
     io_rx_num = std::min<u32>(io_tx_sq_num, io_tx_cq_num);
   }
 
-  /* In case of LLQ use the llq number in the get feature cmd */
+  // In case of LLQ use the llq number in the get feature cmd
   if (adapter->llq)
     io_tx_sq_num = get_feat_ctx->llq.max_llq_num;
 
@@ -522,15 +506,13 @@ u32 ena_calc_max_io_queue_num(struct ena_adapter *adapter,
   max_num_io_queues = std::min<u32>(max_num_io_queues, io_tx_sq_num);
   max_num_io_queues = std::min<u32>(max_num_io_queues, io_tx_cq_num);
 
-  if (unlikely(max_num_io_queues == 0))
+  if (max_num_io_queues == 0)
     ena_e("Number of IO queues cannot not be 0");
 
   return max_num_io_queues;
 }
 
-/* Requests may ask for the checksum offloads, so the device has to provide
- * them.
- */
+// Checks that the device has the Tx checksum offloads.
 int ena_check_offloads(struct ena_adapter *adapter,
                        struct ena_admin_feature_offload_desc *offload_desc) {
   const bool l4_full = offload_desc->tx &
@@ -539,6 +521,7 @@ int ena_check_offloads(struct ena_adapter *adapter,
       offload_desc->tx &
       ENA_ADMIN_FEATURE_OFFLOAD_DESC_TX_L4_IPV4_CSUM_PART_MASK;
 
+  // Requests may ask for the offloads, so the device has to provide them.
   if (!(offload_desc->tx &
         ENA_ADMIN_FEATURE_OFFLOAD_DESC_TX_L3_CSUM_IPV4_MASK) ||
       !(l4_full || l4_partial)) {
@@ -551,13 +534,13 @@ int ena_check_offloads(struct ena_adapter *adapter,
   return 0;
 }
 
-/* The receive buffers must hold any packet, so the largest one is fixed here
- * once.
- */
+// Sets the MTU to the largest the device takes.
 void ena_set_max_mtu(struct ena_adapter *adapter) {
   struct ena_admin_set_feat_cmd cmd = {};
   int rc;
 
+  // The receive buffers must hold any packet, so the largest one is fixed
+  // here once.
   cmd.u.mtu.mtu = adapter->max_mtu;
   rc = adapter->admin.set_feature(ENA_ADMIN_MTU, cmd);
   if (rc)
@@ -566,7 +549,7 @@ void ena_set_max_mtu(struct ena_adapter *adapter) {
     ena_i("MTU %u", adapter->max_mtu);
 }
 
-/* The BAR's virtual address, NULL if the device has none. */
+// The BAR's virtual address, NULL if the device has none.
 void *ena_map_bar(pci::device *dev, ena_bar which, bool write_combining) {
   pci::bar *bar = dev->get_bar(static_cast<int>(which));
 
@@ -591,16 +574,15 @@ void ena_unmap_bars(pci::device *dev) {
   }
 }
 
-/* MSI-X entry 0 would signal the admin and AENQ queues. The device keeps it
- * masked, so nothing is bound to it: MSI-X is enabled for the queue pairs
- * only.
- */
+// Enables MSI-X for the queue pairs.
 int ena_enable_msix(struct ena_adapter *adapter) {
   pci::device *pci_dev = adapter->pci_dev;
 
   if (!pci_dev->is_msix())
     return -ENOTSUP;
 
+  // MSI-X entry 0 would signal the admin and AENQ queues. The device keeps it
+  // masked, so nothing is bound to it.
   adapter->intr = std::make_unique<interrupt_manager>(pci_dev);
   pci_dev->msix_enable();
 
@@ -609,25 +591,22 @@ int ena_enable_msix(struct ena_adapter *adapter) {
 
 int ena_dev_init(struct ena_adapter *adapter) {
   pci::device *pci_dev = adapter->pci_dev;
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
   struct ena_dev_features get_feat_ctx;
-  void *regs, *dev_mem_base;
+  void *dev_mem_base;
   int rc;
 
-  regs = ena_map_bar(pci_dev, ena_bar::regs, false);
-  if (!regs) {
+  if (!ena_map_bar(pci_dev, ena_bar::regs, false)) {
     ena_e("Failed to access the registers BAR");
     return -ENXIO;
   }
-  ena_dev->reg_bar = static_cast<u8 *>(regs);
+  pci::bar &regs = *pci_dev->get_bar(static_cast<int>(ena_bar::regs));
 
-  /* The LLQ is written with 64-bit stores that the CPU may merge. The
-   * memory BAR may be missing on devices without LLQ.
-   */
+  // The LLQ is written with 64-bit stores that the CPU may merge. The
+  // memory BAR may be missing on devices without LLQ.
   dev_mem_base = ena_map_bar(pci_dev, ena_bar::mem, true);
 
-  /* device specific initialization routine */
-  rc = ena_device_init(adapter, &get_feat_ctx);
+  // device specific initialization routine
+  rc = ena_device_init(adapter, regs, &get_feat_ctx);
   if (rc) {
     ena_e("Failed to init ENA device");
     return rc;
@@ -643,7 +622,7 @@ int ena_dev_init(struct ena_adapter *adapter) {
   adapter->max_num_io_queues =
       ena_calc_max_io_queue_num(adapter, &get_feat_ctx);
   rc = ena_calc_io_queue_size(adapter, &get_feat_ctx);
-  if (unlikely(rc != 0 || adapter->max_num_io_queues == 0)) {
+  if (rc != 0 || adapter->max_num_io_queues == 0) {
     rc = -EFAULT;
     goto err_device_destroy;
   }
@@ -659,7 +638,7 @@ int ena_dev_init(struct ena_adapter *adapter) {
          sizeof(adapter->mac_addr));
 
   rc = ena_enable_msix(adapter);
-  if (unlikely(rc < 0)) {
+  if (rc < 0) {
     ena_e("Failed to enable MSI-X");
     goto err_device_destroy;
   }
@@ -671,7 +650,7 @@ err_device_destroy:
   adapter->host_info.reset();
   adapter->aenq.destroy();
   adapter->admin.destroy();
-  ena_com_mmio_reg_read_request_destroy(ena_dev);
+  adapter->ctrl.destroy();
   return rc;
 }
 
@@ -687,9 +666,8 @@ struct ena_adapter *ena_probe(pci::device *pci_dev) {
   auto *adapter = aligned_new<ena_adapter>();
   adapter->pci_dev = pci_dev;
 
-  /* Bus mastering lets the device DMA and raise MSI-X; a kexec'ing Linux
-   * leaves it off.
-   */
+  // Bus mastering lets the device DMA and raise MSI-X; a kexec'ing Linux
+  // leaves it off.
   pci_dev->set_bus_master(true);
 
   rc = ena_dev_init(adapter);
@@ -704,21 +682,20 @@ struct ena_adapter *ena_probe(pci::device *pci_dev) {
   return adapter;
 }
 
-/* The IO queues have to be destroyed by whoever created them before this.
- * In the order of the Linux driver (ena_destroy_device()): the reset makes the
- * device let go of the rings and the host info before they are freed, and
- * stops its events. If the reset fails, the rest is torn down all the same.
- */
+// Resets the device and frees what the probe has set up.
 void ena_remove(struct ena_adapter *adapter) {
-  struct ena_com_dev *ena_dev = &adapter->ena_dev;
-
-  ena_com_dev_reset(ena_dev, ENA_REGS_RESET_SHUTDOWN);
+  // The IO queues have to be destroyed by whoever created them before this.
+  // In the order of the Linux driver (ena_destroy_device()): the reset makes
+  // the device let go of the rings and the host info before they are freed,
+  // and stops its events. If the reset fails, the rest is torn down all the
+  // same.
+  adapter->ctrl.reset(ENA_REGS_RESET_SHUTDOWN);
   adapter->intr.reset();
 
   adapter->admin.stop();
   adapter->aenq.destroy();
   adapter->admin.destroy();
-  ena_com_mmio_reg_read_request_destroy(ena_dev);
+  adapter->ctrl.destroy();
   adapter->host_info.reset();
 
   ena_unmap_bars(adapter->pci_dev);
@@ -728,9 +705,9 @@ void ena_remove(struct ena_adapter *adapter) {
 
 } // namespace
 
-/*********************************************************************
- *  The kernel's driver interface
- *********************************************************************/
+// ********************************************************************
+// The kernel's driver interface
+// *******************************************************************
 namespace ena {
 
 hw::hw_driver *driver::probe(hw::hw_device *dev) {
@@ -759,14 +736,14 @@ void driver::dump_config() {
         _adapter->max_num_io_queues, _adapter->max_mtu);
 }
 
-/*********************************************************************
- *  One-time bring-up of the work request path (ena_wr.hh)
- *********************************************************************/
+// ********************************************************************
+// One-time bring-up of the work request path (ena_wr.hh)
+// *******************************************************************
 ena_adapter *device(unsigned index) {
   return index < ena_adapters.size() ? ena_adapters[index] : nullptr;
 }
 
-/* The probe has set up the queue. */
+// The probe has set up the queue.
 int aenq_init(ena_adapter *adapter) {
   const u32 groups = adapter->all_aenq_groups;
   struct ena_admin_get_feat_resp get_resp;
@@ -777,7 +754,7 @@ int aenq_init(ena_adapter *adapter) {
   if (!rc && (get_resp.u.aenq.supported_groups & groups) != groups) {
     ena_w("AENQ groups 0x%x are not supported (0x%x)", groups,
           get_resp.u.aenq.supported_groups);
-    rc = ENA_COM_UNSUPPORTED;
+    rc = -EOPNOTSUPP;
   }
   if (!rc) {
     cmd.u.aenq.enabled_groups = groups;
@@ -790,24 +767,19 @@ int aenq_init(ena_adapter *adapter) {
 }
 
 void poll_aenq(ena_adapter *adapter) {
+  // Nothing else handles the events: adapter->link_status only changes here.
+  // The event queue takes one caller at a time.
   adapter->aenq.poll([adapter](const ena_admin_aenq_entry &event) {
     ena_handle_aenq_event(adapter, event);
   });
 }
 
-/* The ring indices are masked with depth - 1. */
+// The ring indices are masked with depth - 1.
 static bool valid_depth(u16 depth, u32 max_depth) {
   return std::has_single_bit(depth) && depth <= max_depth;
 }
 
-/* A register the device names by its offset in the registers BAR. */
-static volatile u32 *io_reg(const ena_com_dev *dev, u32 offset) {
-  return reinterpret_cast<volatile u32 *>(dev->reg_bar + offset);
-}
-
-/* Allocates the ring and creates the queue. Only the pair's interrupt needs
- * the unmask register.
- */
+// Allocates the ring and creates the queue.
 template <completion_desc Cdesc>
 static int create_cq(ena_adapter *adapter, u16 depth, u32 msix_entry,
                      cq<Cdesc> &c, volatile u32 **unmask_reg = nullptr) {
@@ -817,11 +789,10 @@ static int create_cq(ena_adapter *adapter, u16 depth, u32 msix_entry,
   void *ring;
   int rc;
 
-  ring = ena_shim_alloc_coherent(depth * sizeof(Cdesc),
-                                 ENA_CDESC_RING_SIZE_ALIGNMENT, &ring_addr);
+  ring = dma_alloc(depth * sizeof(Cdesc), cdesc_ring_alignment, &ring_addr);
   if (!ring) {
     ena_e("Cannot allocate a completion ring of %u entries", depth);
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
   }
 
   cmd.aq_common_descriptor.opcode = ENA_ADMIN_CREATE_CQ;
@@ -836,16 +807,16 @@ static int create_cq(ena_adapter *adapter, u16 depth, u32 msix_entry,
     rc = adapter->admin.exec(cmd, resp);
   if (rc) {
     ena_e("Failed to create IO CQ, rc: %d", rc);
-    ena_shim_free_coherent(ring);
+    dma_free(ring);
     return rc;
   }
 
   c = {.ring = static_cast<const Cdesc *>(ring),
        .head = {.depth = depth},
        .idx = resp.cq_idx};
+  // Only the pair's interrupt needs the unmask register.
   if (unmask_reg)
-    *unmask_reg =
-        io_reg(&adapter->ena_dev, resp.cq_interrupt_unmask_register_offset);
+    *unmask_reg = adapter->ctrl.reg(resp.cq_interrupt_unmask_register_offset);
   return 0;
 }
 
@@ -859,16 +830,14 @@ static void destroy_cq(ena_adapter *adapter, cq<Cdesc> &c) {
   cmd.cq_idx = c.idx;
 
   rc = adapter->admin.exec(cmd, resp);
-  if (rc && rc != ENA_COM_NO_DEVICE)
+  if (rc && rc != -ENODEV)
     ena_e("Failed to destroy IO CQ, rc: %d", rc);
 
-  ena_shim_free_coherent(const_cast<Cdesc *>(c.ring));
+  dma_free(const_cast<Cdesc *>(c.ring));
   c.ring = nullptr;
 }
 
-/* Creates a submission queue that completes into CQ `cq_idx`. With host
- * placement its ring is at `ring_addr`, with device placement it is an LLQ.
- */
+// Creates a submission queue that completes into CQ `cq_idx`.
 static int create_sq(ena_adapter *adapter, ena_admin_sq_direction direction,
                      ena_admin_placement_policy_type placement,
                      dma_addr_t ring_addr, u16 depth, u16 cq_idx,
@@ -889,6 +858,8 @@ static int create_sq(ena_adapter *adapter, ena_admin_sq_direction direction,
   cmd.cq_idx = cq_idx;
   cmd.sq_depth = depth;
 
+  // With host placement the ring is at `ring_addr`, with device placement it
+  // is an LLQ.
   if (placement == ENA_ADMIN_PLACEMENT_POLICY_HOST)
     rc = adapter->admin.set_mem_addr(cmd.sq_ba, ring_addr);
   if (!rc)
@@ -910,39 +881,37 @@ static void destroy_sq(ena_adapter *adapter, ena_admin_sq_direction direction,
   cmd.sq.sq_idx = q.idx;
 
   rc = adapter->admin.exec(cmd, resp);
-  if (rc && rc != ENA_COM_NO_DEVICE)
+  if (rc && rc != -ENODEV)
     ena_e("Failed to destroy IO SQ, rc: %d", rc);
 }
 
 static int create_tx_queue(ena_adapter *adapter, u16 depth, u32 msix_entry,
                            tx_queue &q, send_cq &c, volatile u32 **unmask_reg) {
-  ena_com_dev *dev = &adapter->ena_dev;
   struct ena_admin_acq_create_sq_resp_desc resp;
   const u16 max_burst = adapter->max_tx_burst;
   int rc;
 
-  /* post_send() writes the LLQ layout the probe asks for and no other. */
+  // post_send() writes the LLQ layout the probe asks for and no other.
   if (!adapter->llq)
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
 
-  /* A send of kMaxSGLLen segments: its tx descs and the meta desc must be
-   * within the device's limit, its LLQ entries within one burst.
-   */
+  // A send of kMaxSGLLen segments: its tx descs and the meta desc must be
+  // within the device's limit, its LLQ entries within one burst.
   if (adapter->max_tx_sgl_size <= send_wr::kMaxSGLLen ||
       (max_burst && max_burst < llq_entries(send_wr::kMaxSGLLen))) {
     ena_e("Tx limits too small: %u descs per packet, %u entries per burst",
           adapter->max_tx_sgl_size, max_burst);
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
   }
 
   if (!valid_depth(depth, adapter->max_tx_ring_size))
-    return ENA_COM_INVAL;
+    return -EINVAL;
 
   rc = create_cq(adapter, depth, msix_entry, c, unmask_reg);
   if (rc)
     return rc;
 
-  /* The ring is the device's: the LLQ in the memory BAR. */
+  // The ring is the device's: the LLQ in the memory BAR.
   rc = create_sq(adapter, ENA_ADMIN_SQ_DIRECTION_TX,
                  ENA_ADMIN_PLACEMENT_POLICY_DEV, 0, depth, c.idx, resp);
   if (rc) {
@@ -950,7 +919,7 @@ static int create_tx_queue(ena_adapter *adapter, u16 depth, u32 msix_entry,
     return rc;
   }
 
-  q = tx_queue{{.db = io_reg(dev, resp.sq_doorbell_offset),
+  q = tx_queue{{.db = adapter->ctrl.reg(resp.sq_doorbell_offset),
                 .tail = {.depth = depth},
                 .idx = resp.sq_idx},
                adapter->llq + resp.llq_descriptors_offset,
@@ -965,20 +934,19 @@ static void destroy_tx_queue(ena_adapter *adapter, tx_queue &q, send_cq &c) {
 
 static int create_rx_queue(ena_adapter *adapter, u16 depth, u32 msix_entry,
                            rx_queue &q, recv_cq &c) {
-  ena_com_dev *dev = &adapter->ena_dev;
   struct ena_admin_acq_create_sq_resp_desc resp;
   dma_addr_t ring_addr;
   void *ring;
   int rc;
 
   if (!valid_depth(depth, adapter->max_rx_ring_size))
-    return ENA_COM_INVAL;
+    return -EINVAL;
 
-  ring = ena_shim_alloc_coherent(depth * sizeof(ena_eth_io_rx_desc),
-                                 ENA_CACHE_LINE_SIZE, &ring_addr);
+  ring = dma_alloc(depth * sizeof(ena_eth_io_rx_desc), cache_line_size,
+                   &ring_addr);
   if (!ring) {
     ena_e("Cannot allocate an Rx ring of %u entries", depth);
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
   }
 
   rc = create_cq(adapter, depth, msix_entry, c);
@@ -991,7 +959,7 @@ static int create_rx_queue(ena_adapter *adapter, u16 depth, u32 msix_entry,
   if (rc)
     goto err_destroy_cq;
 
-  q = rx_queue{{.db = io_reg(dev, resp.sq_doorbell_offset),
+  q = rx_queue{{.db = adapter->ctrl.reg(resp.sq_doorbell_offset),
                 .tail = {.depth = depth},
                 .idx = resp.sq_idx},
                static_cast<ena_eth_io_rx_desc *>(ring)};
@@ -1000,45 +968,45 @@ static int create_rx_queue(ena_adapter *adapter, u16 depth, u32 msix_entry,
 err_destroy_cq:
   destroy_cq(adapter, c);
 err_free_ring:
-  ena_shim_free_coherent(ring);
+  dma_free(ring);
   return rc;
 }
 
 static void destroy_rx_queue(ena_adapter *adapter, rx_queue &q, recv_cq &c) {
   destroy_sq(adapter, ENA_ADMIN_SQ_DIRECTION_RX, q);
   destroy_cq(adapter, c);
-  ena_shim_free_coherent(q.ring);
+  dma_free(q.ring);
   q.ring = nullptr;
 }
 
-/* Binds the pair's MSI-X entry to a vector. The entry stays masked and the
- * vector has no handler yet.
- */
+// Binds the pair's MSI-X entry to a vector.
 static int request_io_irq(ena_adapter *adapter, u16 index, sched::cpu *cpu,
                           msix_vector *&vector) {
   const unsigned entry = ENA_IO_IRQ_IDX(index);
 
   if (entry >= adapter->pci_dev->msix_get_num_entries()) {
     ena_e("No MSI-X entry for queue pair %u", index);
-    return ENA_COM_NO_SPACE;
+    return -ENOSPC;
   }
   if (cpu && cpu->arch.apic_id > max_msix_apic_id) {
     ena_e("MSI-X cannot reach CPU %u, APIC ID %u", cpu->id, cpu->arch.apic_id);
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
   }
 
   const auto vectors = adapter->intr->request_vectors(1);
   if (vectors.empty())
-    return ENA_COM_NO_SPACE;
+    return -ENOSPC;
 
   if (!adapter->intr->setup_entry(entry, vectors.front())) {
     adapter->intr->free_vectors(vectors);
     return -EIO;
   }
-  /* The entry may only be written while it is masked. */
+  // The entry may only be written while it is masked. Without a CPU the
+  // kernel's default stays, on x64 the CPU with APIC ID 0.
   if (cpu)
     vectors.front()->set_affinity(cpu);
 
+  // The entry stays masked and the vector has no handler yet.
   vector = vectors.front();
   return 0;
 }
@@ -1048,8 +1016,11 @@ int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
   volatile u32 *unmask_reg;
   int rc;
 
+  // `index` selects the pair's MSI-X entry, so no two pairs that exist at
+  // the same time share one. The driver keeps no table of the pairs: `q`
+  // holds all there is to know about its queues.
   if (index >= adapter->max_num_io_queues)
-    return ENA_COM_INVAL;
+    return -EINVAL;
 
   q.irq = nullptr;
   if (attr.irq) {
@@ -1059,7 +1030,7 @@ int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
     msix_entry = ENA_IO_IRQ_IDX(index);
   }
 
-  /* As in Linux' ena_unmask_interrupt(), the Tx CQ reaches the vector. */
+  // As in Linux' ena_unmask_interrupt(), the Tx CQ reaches the vector.
   rc = create_tx_queue(adapter, attr.tx_depth, msix_entry, q.tx, q.tx_cq,
                        &unmask_reg);
   if (rc)
@@ -1069,7 +1040,7 @@ int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
   if (rc)
     goto err_destroy_tx;
 
-  /* The pair is complete, so the handler may run from here on. */
+  // The pair is complete, so the handler may run from here on.
   if (q.irq) {
     const qp_irq irq{attr.irq, attr.irq_ctx, unmask_reg};
 
@@ -1090,9 +1061,8 @@ err_free_irq:
 }
 
 void destroy_qp(ena_adapter *adapter, qp &q) {
-  /* The handler uses the queues and unmasks, so it is stopped first.
-   * Interrupts are handled inside an RCU read section.
-   */
+  // The handler uses the queues and unmasks, so it is stopped first.
+  // Interrupts are handled inside an RCU read section.
   if (q.irq) {
     q.irq->msix_mask_entries();
     osv::rcu_synchronize();
@@ -1107,7 +1077,7 @@ void destroy_qp(ena_adapter *adapter, qp &q) {
   }
 }
 
-/* Selects Toeplitz with ena_rss_key and init value 0. */
+// Selects Toeplitz with ena_rss_key and init value 0.
 static int rss_set_hash_function(admin_queue &admin) {
   struct ena_admin_get_feat_resp get_resp;
   struct ena_admin_set_feat_cmd cmd = {};
@@ -1117,13 +1087,13 @@ static int rss_set_hash_function(admin_queue &admin) {
   if (rc)
     return rc;
   if (!(get_resp.u.flow_hash_func.supported_func & BIT(ENA_ADMIN_TOEPLITZ)))
-    return ENA_COM_UNSUPPORTED;
+    return -EOPNOTSUPP;
 
   ctrl_buf<ena_admin_feature_rss_flow_hash_control> key;
   if (!key.virt)
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
 
-  /* The device stores the key as an array of 32-bit parts. */
+  // The device stores the key as an array of 32-bit parts.
   key.virt->key_parts = std::size(key.virt->key);
   memcpy(key.virt->key, ena_rss_key.data(), ena_rss_key.size());
 
@@ -1133,9 +1103,7 @@ static int rss_set_hash_function(admin_queue &admin) {
                            key.bytes);
 }
 
-/* Selects rss_hash_inputs. The protocols it does not name keep the device's
- * selection.
- */
+// Selects rss_hash_inputs.
 static int rss_set_hash_fields(admin_queue &admin) {
   struct ena_admin_get_feat_resp get_resp;
   struct ena_admin_set_feat_cmd cmd = {};
@@ -1143,20 +1111,21 @@ static int rss_set_hash_fields(admin_queue &admin) {
 
   ctrl_buf<ena_admin_feature_rss_hash_control> ctrl;
   if (!ctrl.virt)
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
 
   rc = admin.get_feature(ENA_ADMIN_RSS_HASH_INPUT, get_resp, 0, ctrl.phys,
                          ctrl.bytes);
   if (rc)
     return rc;
 
+  // The protocols not named here keep the device's selection.
   for (const auto &[proto, fields] : rss_hash_inputs) {
     const u16 supported = ctrl.virt->supported_fields[proto].fields;
 
     if ((supported & fields) != fields) {
       ena_w("RSS hash fields 0x%x of protocol %d are not supported (0x%x)",
             fields, proto, supported);
-      return ENA_COM_UNSUPPORTED;
+      return -EOPNOTSUPP;
     }
     ctrl.virt->selected_fields[proto].fields = fields;
   }
@@ -1169,7 +1138,7 @@ static int rss_set_hash_fields(admin_queue &admin) {
                            ctrl.bytes);
 }
 
-/* Fills the device's indirection table round-robin over the Rx queues. */
+// Fills the device's indirection table round-robin over the Rx queues.
 static int rss_set_table(admin_queue &admin,
                          std::span<const rx_queue *const> rx_queues) {
   struct ena_admin_get_feat_resp get_resp;
@@ -1183,14 +1152,16 @@ static int rss_set_table(admin_queue &admin,
   const u16 log_size = get_resp.u.ind_table.max_size;
   if (log_size > max_rss_table_log_size) {
     ena_e("Indirection table size is too large: log size %u", log_size);
-    return ENA_COM_INVAL;
+    return -EINVAL;
   }
 
   const size_t entries = size_t{1} << log_size;
   ctrl_buf<ena_admin_rss_ind_table_entry> table(entries);
   if (!table.virt)
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
 
+  // The queues are those of created pairs: the device has given each its
+  // index.
   for (size_t i = 0; i < entries; i++)
     table.virt[i].cq_idx = rx_queues[i % rx_queues.size()]->idx;
 
@@ -1206,10 +1177,10 @@ int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues) {
   int rc;
 
   if (rx_queues.empty())
-    return ENA_COM_INVAL;
+    return -EINVAL;
 
   rc = rss_set_hash_function(admin);
-  if (rc == ENA_COM_UNSUPPORTED) {
+  if (rc == -EOPNOTSUPP) {
     ena_w("Setting the RSS hash function is not supported. Using the device "
           "defaults");
   } else if (rc != 0) {
@@ -1218,7 +1189,7 @@ int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues) {
   }
 
   rc = rss_set_hash_fields(admin);
-  if (rc == ENA_COM_UNSUPPORTED) {
+  if (rc == -EOPNOTSUPP) {
     ena_w(
         "Setting RSS hash fields is not supported. Using the device defaults");
   } else if (rc != 0) {

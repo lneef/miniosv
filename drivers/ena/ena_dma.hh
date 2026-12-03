@@ -2,20 +2,57 @@
 
 #pragma once
 
+// Memory the device reads or writes, and its addresses as the device takes
+// them.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <utility>
 
-#include "ena_shim.h"
+#include <osv/contiguous_alloc.hh>
+#include <osv/types.h>
+#include <osv/virt_to_phys.hh>
 
 namespace ena {
 
-// Zeroed, physically contiguous memory the device reads or writes. Empty
-// until it is assigned an allocation, and empty if that allocation failed.
+// The address of host memory that is handed to the device.
+using dma_addr_t = u64;
+
+// The device takes an address in two halves.
+constexpr u32 lower_32_bits(dma_addr_t addr) { return u32(addr); }
+constexpr u32 upper_32_bits(dma_addr_t addr) { return u32(addr >> 32); }
+
+// What memory for the device is aligned to at least.
+inline constexpr size_t cache_line_size = 64;
+
+// Allocates zeroed, physically contiguous memory for the device.
+inline void *dma_alloc(size_t bytes, size_t alignment, dma_addr_t *phys) {
+  void *virt = memory::alloc_phys_contiguous_aligned(
+      bytes, std::max(alignment, cache_line_size), false);
+
+  if (!virt) {
+    *phys = 0;
+    return nullptr;
+  }
+  memset(virt, 0, bytes);
+  *phys = mmu::virt_to_phys(virt);
+  return virt;
+}
+
+inline void dma_free(void *virt) {
+  if (virt)
+    memory::free_phys_contiguous_aligned(virt);
+}
+
+// Owns zeroed, physically contiguous memory the device reads or writes.
 class dma_buf {
 public:
   dma_buf() = default;
 
-  explicit dma_buf(size_t bytes, size_t alignment = ENA_CACHE_LINE_SIZE) {
-    _virt = ena_shim_alloc_coherent(bytes, alignment, &_phys);
+  explicit dma_buf(size_t bytes, size_t alignment = cache_line_size) {
+    _virt = dma_alloc(bytes, alignment, &_phys);
+    // The buffer is empty if the allocation failed.
     _bytes = _virt ? bytes : 0;
   }
 
@@ -37,7 +74,7 @@ public:
   ~dma_buf() { reset(); }
 
   void reset() {
-    ena_shim_free_coherent(_virt);
+    dma_free(_virt);
     _virt = nullptr;
     _phys = 0;
     _bytes = 0;

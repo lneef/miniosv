@@ -12,7 +12,7 @@
 #include <cstring>
 #include <span>
 
-#include "base/ena_plat.h"
+#include "ena_defs.hh"
 #include "processor.hh"
 
 namespace ena {
@@ -352,6 +352,9 @@ inline void write_send(tx_queue &q, const send_wr &wr, const tx_map &map) {
     }
     hdr = q.push_buf.data();
   }
+
+  // https://mail-archive.com/dev@dpdk.org/msg345333.html
+  processor::store_barrier();
 
   volatile u64 *entry = q.entry();
   volatile u64 *const end = entry + entry_words;

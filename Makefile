@@ -526,8 +526,7 @@ endif
 drivers += drivers/driver.o
 
 ifeq ($(conf_drivers_ena),1)
-drivers += drivers/ena/base/ena_com.o
-drivers += drivers/ena/ena_shim.o
+drivers += drivers/ena/ena_controller.o
 drivers += drivers/ena/ena_admin.o
 drivers += drivers/ena/ena_aenq.o
 drivers += drivers/ena/ena.o

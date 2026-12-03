@@ -4,6 +4,7 @@
  */
 
 #include <bit>
+#include <cerrno>
 
 #include <osv/debug.h>
 
@@ -24,28 +25,23 @@ constexpr u32 aenq_caps =
                    ENA_REGS_AENQ_CAPS_AENQ_ENTRY_SIZE_MASK,
                    ENA_REGS_AENQ_CAPS_AENQ_ENTRY_SIZE_SHIFT);
 
-volatile u32 *reg(const ena_com_dev &dev, u32 offset) {
-  return reinterpret_cast<volatile u32 *>(dev.reg_bar + offset);
-}
-
 } // namespace
 
-int aenq::init(ena_com_dev &dev) {
+int aenq::init(controller &dev) {
   _ring = dma_buf(depth * sizeof(ena_admin_aenq_entry));
   if (!_ring) {
     tprintf_e("ena", "Cannot allocate the event queue");
-    return ENA_COM_NO_MEM;
+    return -ENOMEM;
   }
 
   _head = depth;
   _phase = 1;
-  _head_db = reg(dev, ENA_REGS_AENQ_HEAD_DB_OFF);
+  _head_db = dev.reg(ENA_REGS_AENQ_HEAD_DB_OFF);
 
-  ena_shim_write32(lower_32_bits(_ring.phys()),
-                   reg(dev, ENA_REGS_AENQ_BASE_LO_OFF));
-  ena_shim_write32(upper_32_bits(_ring.phys()),
-                   reg(dev, ENA_REGS_AENQ_BASE_HI_OFF));
-  ena_shim_write32(aenq_caps, reg(dev, ENA_REGS_AENQ_CAPS_OFF));
+  // This goes after the admin queue's setup and before its first command.
+  dev.write(ENA_REGS_AENQ_BASE_LO_OFF, lower_32_bits(_ring.phys()));
+  dev.write(ENA_REGS_AENQ_BASE_HI_OFF, upper_32_bits(_ring.phys()));
+  dev.write(ENA_REGS_AENQ_CAPS_OFF, aenq_caps);
 
   return 0;
 }
@@ -59,7 +55,8 @@ void aenq::enable() {
   if (_head != depth)
     tprintf_e("ena", "Event queue enabled in an invalid state, head %u", _head);
 
-  ena_shim_write32(depth, _head_db);
+  processor::store_barrier();
+  *_head_db = depth;
 }
 
 const ena_admin_aenq_entry *aenq::front() const {
@@ -71,9 +68,8 @@ const ena_admin_aenq_entry *aenq::front() const {
   if ((flags & ENA_ADMIN_AENQ_COMMON_DESC_PHASE_MASK) != _phase)
     return nullptr;
 
-  /* The device writes the phase bit last, so the rest of the event may only
-   * be read after the bit was seen.
-   */
+  // The device writes the phase bit last, so the rest of the event may only
+  // be read after the bit was seen.
   processor::load_barrier();
   return event;
 }
@@ -84,9 +80,9 @@ void aenq::pop() {
 }
 
 void aenq::release() {
-  /* The doorbell is written after all handled events were read. */
-  processor::mfence();
-  ena_shim_write32(_head, _head_db);
+  // The doorbell is written after all handled events were read.
+  processor::full_barrier();
+  *_head_db = _head;
 }
 
 } // namespace ena

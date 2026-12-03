@@ -15,19 +15,19 @@
 // common with this one.
 
 #include <array>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <type_traits>
 
 #include <osv/mutex.h>
 
-#include "base/ena_com.h"
+#include "ena_controller.hh"
 #include "ena_dma.hh"
 
 namespace ena {
 
-// A command is at most one entry of the submission ring and starts with the
-// common descriptor.
+// A command: at most one submission ring entry, the common descriptor first.
 template <class T>
 concept admin_command =
     std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T> &&
@@ -44,52 +44,34 @@ class admin_queue {
 public:
   static constexpr u16 depth = 32;
 
-  // Allocates the rings and hands them to the device, which must have been
-  // reset (ena_com_dev_reset()). `dev` has to outlive the queue.
-  int init(ena_com_dev &dev);
+  // Allocates the rings and hands them to `dev`, which must outlive the queue.
+  int init(controller &dev);
 
-  // Frees the rings. No command may be waiting for its completion (stop()
-  // sees to that if other threads run commands), and the device must not
-  // write completions any more. Later commands fail with ENA_COM_NO_DEVICE.
+  // Frees the rings. Later commands fail with -ENODEV.
   void destroy();
 
-  // Fails the commands that wait for their completion and all later ones with
-  // ENA_COM_NO_DEVICE, and returns once none is waiting any more.
+  // Fails waiting and later commands with -ENODEV; returns once none waits.
   void stop();
 
-  // Masks or unmasks the admin interrupt. The event queue raises the same
-  // interrupt, so the mask covers it as well.
+  // Masks or unmasks the admin interrupt, which the event queue shares.
   void mask_irq(bool mask);
 
   // Runs a command and waits for its completion, which is copied to `resp`.
-  // 0, or a negative ENA_COM_* value:
-  //  - ENA_COM_NO_DEVICE: the queue does not run (any more)
-  //  - ENA_COM_TIMER_EXPIRED: no completion in time; the queue stops running
-  //  - ENA_COM_NO_SPACE: `depth` commands are waiting already; the queue
-  //    stops running
-  //  - otherwise what the device's completion status maps to. That includes
-  //    ENA_COM_INVAL, which is also what a command returns whose id is still
-  //    in use by an earlier one; only then the queue stops running
   template <admin_command Cmd, admin_response Resp>
   int exec(const Cmd &cmd, Resp &resp) {
     static_assert(offsetof(Cmd, aq_common_descriptor) == 0);
     return exec(&cmd, sizeof(cmd), &resp, sizeof(resp));
   }
 
-  // GET_FEATURE in the given version of the feature's layout. Returns
-  // ENA_COM_UNSUPPORTED without asking the device if it does not list the
-  // feature. With `len` the device writes the feature's data to `addr`.
+  // GET_FEATURE in the given version of the feature's layout.
   int get_feature(ena_admin_aq_feature_id id, ena_admin_get_feat_resp &resp,
                   u8 version = 0, dma_addr_t addr = 0, u32 len = 0);
 
-  // SET_FEATURE with the values in cmd.u. Returns ENA_COM_UNSUPPORTED without
-  // asking the device if it does not list the feature. With `len` the device
-  // reads further data at `addr`.
+  // SET_FEATURE with the values in cmd.u.
   int set_feature(ena_admin_aq_feature_id id, ena_admin_set_feat_cmd &cmd,
                   dma_addr_t addr = 0, u32 len = 0);
 
-  // Writes the address of host memory into a command. ENA_COM_INVAL if the
-  // device cannot address it.
+  // Writes the address of host memory into a command.
   int set_mem_addr(ena_common_mem_addr &dst, dma_addr_t addr) const;
 
 private:
@@ -100,8 +82,7 @@ private:
     aborted,
   };
 
-  // What a waiting command needs, indexed by the command's id. Guarded by
-  // _lock.
+  // What a waiting command needs, indexed by its id. Guarded by _lock.
   struct context {
     void *resp = nullptr;
     u32 resp_size = 0;
@@ -123,9 +104,8 @@ private:
   int feature(ena_admin_aq_opcode opcode, ena_admin_aq_feature_id id, Cmd &cmd,
               Resp &resp, dma_addr_t addr, u32 len);
 
-  ena_com_dev *_dev = nullptr;
-  // Guards the rings, the contexts and the state below. A sleeping lock,
-  // never held across a poll's sleep.
+  controller *_dev = nullptr;
+  // Guards the rings, the contexts and the state below. Not held over a sleep.
   mutex _lock;
 
   dma_buf _sq;
@@ -140,7 +120,7 @@ private:
 
   u16 _next_id = 0;
   u32 _outstanding = 0;
-  u32 _timeout_us = 0;
+  std::chrono::microseconds _timeout{0};
   bool _running = false;
   std::array<context, depth> _contexts{};
 };
