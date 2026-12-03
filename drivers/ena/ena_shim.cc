@@ -66,8 +66,6 @@ void ena_shim_udelay(u64 us) {
     processor::spin_hint();
 }
 
-void ena_shim_mb() { processor::mfence(); }
-
 void ena_shim_load_barrier() { processor::load_barrier(); }
 
 void *ena_shim_alloc_coherent(size_t size, size_t alignment, dma_addr_t *phys) {

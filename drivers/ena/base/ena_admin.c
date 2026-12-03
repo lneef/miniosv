@@ -354,10 +354,10 @@ ena_com_check_supported_feature_id(struct ena_com_dev *ena_dev,
   return true;
 }
 
-int ena_com_get_feature(struct ena_com_dev *ena_dev,
-                        struct ena_admin_get_feat_resp *get_resp,
-                        enum ena_admin_aq_feature_id feature_id,
-                        u8 feature_ver) {
+static int ena_com_get_feature(struct ena_com_dev *ena_dev,
+                               struct ena_admin_get_feat_resp *get_resp,
+                               enum ena_admin_aq_feature_id feature_id,
+                               u8 feature_ver) {
   struct ena_com_admin_queue *admin_queue;
   struct ena_admin_get_feat_cmd get_cmd;
   int ret;

@@ -16,6 +16,7 @@
 #include "drivers/pci-device.hh"
 
 #include "base/ena_com.h"
+#include "ena_aenq.hh"
 #include "ena_wr.hh"
 
 inline constexpr u16 ena_pci_vendor_id = 0x1d0f;
@@ -40,6 +41,8 @@ struct ena_adapter {
   ena_com_dev ena_dev;
 
   pci::device *pci_dev;
+
+  ena::aenq aenq;
 
   // The admin interrupt (MSI-X entry 0) stays masked: the events are polled
   // (ena::poll_aenq()). The manager hands out the vectors of the queue pairs.

@@ -116,7 +116,7 @@ void ena_com_set_admin_running_state(struct ena_com_dev *ena_dev, bool state);
  * @polling: mask (true) or unmask (false) the interrupt
  *
  * Admin completions are always polled; this only sets the interrupt mask.
- * The AENQ raises the same interrupt, so the mask covers its events as well.
+ * The event queue raises the same interrupt, so the mask covers it as well.
  */
 void ena_com_set_admin_polling_mode(struct ena_com_dev *ena_dev, bool polling);
 
@@ -165,20 +165,6 @@ int ena_com_execute_admin_command(struct ena_com_admin_queue *admin_queue,
  */
 int ena_com_mem_addr_set(struct ena_com_dev *ena_dev,
                          struct ena_common_mem_addr *ena_addr, dma_addr_t addr);
-
-/* ena_com_get_feature - Read a feature from the device
- * @ena_dev: ENA communication layer struct
- * @get_resp: the completion of the GET_FEATURE command
- * @feature_id: the feature to read
- * @feature_ver: the version of the feature's layout the caller expects
- *
- * @return - 0 on success, ENA_COM_UNSUPPORTED if the device does not offer
- * the feature, another negative value on failure.
- */
-int ena_com_get_feature(struct ena_com_dev *ena_dev,
-                        struct ena_admin_get_feat_resp *get_resp,
-                        enum ena_admin_aq_feature_id feature_id,
-                        u8 feature_ver);
 
 /* ena_com_get_dev_attr_feat - Get device features
  * @ena_dev: ENA communication layer struct

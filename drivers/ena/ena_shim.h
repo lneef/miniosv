@@ -98,13 +98,6 @@ void ena_shim_log(enum ena_shim_log_level level, const char *fmt, ...);
 #define ena_trc_err(dev, format, ...)                                          \
   (ENA_TOUCH(dev), ena_shim_log(ENA_SHIM_LOG_ERR, format, ##__VA_ARGS__))
 
-#define ENA_WARN(cond, dev, format, ...)                                       \
-  do {                                                                         \
-    if (unlikely(cond))                                                        \
-      ena_trc_err(dev, "Warn failed on %s:%d:" format, __func__, __LINE__,     \
-                  ##__VA_ARGS__);                                              \
-  } while (0)
-
 /* Time, in microseconds of uptime. */
 typedef u64 ena_time_t;
 
@@ -177,20 +170,15 @@ static inline u32 ena_shim_read32(const volatile void *reg) {
 
 #define ENA_REG_WRITE32(bus, value, reg)                                       \
   (ENA_TOUCH(bus), ena_shim_write32((value), (reg)))
-#define ENA_REG_WRITE32_RELAXED(bus, value, reg)                               \
-  ENA_REG_WRITE32(bus, value, reg)
 #define ENA_REG_READ32(bus, reg) (ENA_TOUCH(bus), ena_shim_read32(reg))
 #define ENA_DB_SYNC(handle) ENA_TOUCH(handle)
 
 /* The base driver is C, so it reaches the barriers of processor.hh through
  * ena_shim.cc.
  */
-void ena_shim_mb(void);
 void ena_shim_load_barrier(void);
 
-#define mb() ena_shim_mb()
 #define dma_rmb() ena_shim_load_barrier()
-#define mmiowb()
 
 #define READ_ONCE(var) (*((volatile __typeof__(var) *)(&(var))))
 #define READ_ONCE8(var) READ_ONCE(var)

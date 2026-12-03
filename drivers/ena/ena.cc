@@ -144,43 +144,32 @@ constexpr u16 max_rss_table_log_size = 16;
 /* ena_admin_feature_rss_ind_table::inline_index when the whole table is set. */
 constexpr u32 rss_no_inline_entry = std::numeric_limits<u32>::max();
 
-/******************************************************************************
- ******************************** AENQ Handlers *******************************
- *****************************************************************************/
-void ena_update_on_link_change(void *adapter_data,
-                               struct ena_admin_aenq_entry *aenq_e) {
-  auto *adapter = static_cast<ena_adapter *>(adapter_data);
-  auto *aenq_link_desc =
-      reinterpret_cast<ena_admin_aenq_link_change_desc *>(aenq_e);
+/* Called by ena::poll_aenq() for every event the device has posted. */
+void ena_handle_aenq_event(struct ena_adapter *adapter,
+                           const struct ena_admin_aenq_entry &event) {
+  switch (event.aenq_common_desc.group) {
+  case ENA_ADMIN_LINK_CHANGE: {
+    auto *desc =
+        reinterpret_cast<const ena_admin_aenq_link_change_desc *>(&event);
 
-  adapter->link_status =
-      aenq_link_desc->flags & ENA_ADMIN_AENQ_LINK_CHANGE_DESC_LINK_STATUS_MASK;
+    adapter->link_status =
+        desc->flags & ENA_ADMIN_AENQ_LINK_CHANGE_DESC_LINK_STATUS_MASK;
+    break;
+  }
+  case ENA_ADMIN_CONF_NOTIFICATIONS: {
+    auto *desc =
+        reinterpret_cast<const ena_admin_aenq_conf_notifications_desc *>(
+            &event);
+
+    for (u64 bitmap = desc->notifications_bitmap; bitmap; bitmap &= bitmap - 1)
+      ena_w("Sub-optimal configuration notification code: %d",
+            std::countr_zero(bitmap) + 1);
+    break;
+  }
+  default:
+    ena_e("Unknown event was received or event with unimplemented handler");
+  }
 }
-
-void ena_suboptimal_configuration(void *adapter_data,
-                                  struct ena_admin_aenq_entry *aenq_e) {
-  auto *desc =
-      reinterpret_cast<ena_admin_aenq_conf_notifications_desc *>(aenq_e);
-
-  for (u64 bitmap = desc->notifications_bitmap; bitmap; bitmap &= bitmap - 1)
-    ena_w("Sub-optimal configuration notification code: %d",
-          std::countr_zero(bitmap) + 1);
-}
-
-/* Called for an unknown event group or one without a handler. */
-void unimplemented_aenq_handler(void *data,
-                                struct ena_admin_aenq_entry *aenq_e) {
-  ena_e("Unknown event was received or event with unimplemented handler");
-}
-
-constinit ena_aenq_handlers aenq_handlers = [] {
-  ena_aenq_handlers table{};
-
-  table.handlers[ENA_ADMIN_LINK_CHANGE] = ena_update_on_link_change;
-  table.handlers[ENA_ADMIN_CONF_NOTIFICATIONS] = ena_suboptimal_configuration;
-  table.unimplemented_handler = unimplemented_aenq_handler;
-  return table;
-}();
 
 void ena_config_host_info(struct ena_com_dev *ena_dev) {
   struct ena_admin_host_info *host_info;
@@ -343,7 +332,7 @@ int ena_device_init(struct ena_adapter *adapter,
     goto err_mmio_read_less;
   }
 
-  rc = ena_com_aenq_init(ena_dev, &aenq_handlers);
+  rc = adapter->aenq.init(*ena_dev);
   if (rc) {
     ena_e("Cannot initialize ENA event queue");
     goto err_admin_init;
@@ -373,7 +362,7 @@ int ena_device_init(struct ena_adapter *adapter,
 
 err_aenq_init:
   ena_com_delete_host_info(ena_dev);
-  ena_com_aenq_destroy(ena_dev);
+  adapter->aenq.destroy();
 
 err_admin_init:
   ena_com_admin_destroy(ena_dev);
@@ -621,13 +610,13 @@ int ena_dev_init(struct ena_adapter *adapter) {
     ena_e("Failed to enable MSI-X");
     goto err_device_destroy;
   }
-  ena_com_admin_aenq_enable(ena_dev);
+  adapter->aenq.enable();
 
   return 0;
 
 err_device_destroy:
   ena_com_delete_host_info(ena_dev);
-  ena_com_aenq_destroy(ena_dev);
+  adapter->aenq.destroy();
   ena_com_admin_destroy(ena_dev);
   ena_com_mmio_reg_read_request_destroy(ena_dev);
   return rc;
@@ -672,7 +661,7 @@ void ena_remove(struct ena_adapter *adapter) {
   adapter->intr.reset();
 
   ena_com_delete_host_info(ena_dev);
-  ena_com_aenq_destroy(ena_dev);
+  adapter->aenq.destroy();
   ena_com_admin_destroy(ena_dev);
   ena_com_mmio_reg_read_request_destroy(ena_dev);
 
@@ -721,11 +710,28 @@ ena_adapter *device(unsigned index) {
   return index < ena_adapters.size() ? ena_adapters[index] : nullptr;
 }
 
-/* The probe has set up the queue and the handlers. */
+/* The probe has set up the queue. */
 int aenq_init(ena_adapter *adapter) {
+  ena_com_dev *dev = &adapter->ena_dev;
+  const u32 groups = adapter->all_aenq_groups;
+  struct ena_admin_get_feat_cmd get_cmd = {};
+  struct ena_admin_get_feat_resp get_resp;
+  struct ena_admin_set_feat_cmd cmd = {};
+  struct ena_admin_set_feat_resp resp;
   int rc;
 
-  rc = ena_com_set_aenq_config(&adapter->ena_dev, adapter->all_aenq_groups);
+  rc = feature_exec(dev, ENA_ADMIN_GET_FEATURE, ENA_ADMIN_AENQ_CONFIG, get_cmd,
+                    get_resp);
+  if (!rc && (get_resp.u.aenq.supported_groups & groups) != groups) {
+    ena_w("AENQ groups 0x%x are not supported (0x%x)", groups,
+          get_resp.u.aenq.supported_groups);
+    rc = ENA_COM_UNSUPPORTED;
+  }
+  if (!rc) {
+    cmd.u.aenq.enabled_groups = groups;
+    rc = feature_exec(dev, ENA_ADMIN_SET_FEATURE, ENA_ADMIN_AENQ_CONFIG, cmd,
+                      resp);
+  }
   if (rc != 0)
     ena_e("Cannot configure AENQ groups, rc=%d", rc);
 
@@ -733,7 +739,9 @@ int aenq_init(ena_adapter *adapter) {
 }
 
 void poll_aenq(ena_adapter *adapter) {
-  ena_com_aenq_intr_handler(&adapter->ena_dev, adapter);
+  adapter->aenq.poll([adapter](const ena_admin_aenq_entry &event) {
+    ena_handle_aenq_event(adapter, event);
+  });
 }
 
 /* The ring indices are masked with depth - 1. */
