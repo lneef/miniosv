@@ -47,7 +47,6 @@ typedef void *ena_mem_handle_t;
 #define ENA_CACHE_LINE_SIZE 64
 #define ENA_CDESC_RING_SIZE_ALIGNMENT (1 << 12)
 
-#define ____cacheline_aligned __attribute__((aligned(ENA_CACHE_LINE_SIZE)))
 #define __iomem
 
 #ifndef likely
@@ -151,16 +150,6 @@ void ena_shim_free_coherent(void *virt);
 #define ENA_MEM_ALLOC_COHERENT(dmadev, size, virt, phys, handle)               \
   ENA_MEM_ALLOC_COHERENT_ALIGNED(dmadev, size, virt, phys, handle,             \
                                  ENA_CACHE_LINE_SIZE)
-#define ENA_MEM_ALLOC_COHERENT_NODE_ALIGNED(dmadev, size, virt, phys, handle,  \
-                                            node, alignment)                   \
-  do {                                                                         \
-    ENA_TOUCH(node);                                                           \
-    ENA_MEM_ALLOC_COHERENT_ALIGNED(dmadev, size, virt, phys, handle,           \
-                                   alignment);                                 \
-  } while (0)
-#define ENA_MEM_ALLOC_COHERENT_NODE(dmadev, size, virt, phys, handle, node)    \
-  ENA_MEM_ALLOC_COHERENT_NODE_ALIGNED(dmadev, size, virt, phys, handle, node,  \
-                                      ENA_CACHE_LINE_SIZE)
 #define ENA_MEM_FREE_COHERENT(dmadev, size, virt, phys, handle)                \
   (ENA_TOUCH(dmadev), ENA_TOUCH(size), ENA_TOUCH(virt), ENA_TOUCH(phys),       \
    ena_shim_free_coherent(handle))

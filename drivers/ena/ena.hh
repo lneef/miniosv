@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <memory>
+#include <span>
 
 #include <osv/msi.hh>
 #include <osv/sched.hh>
@@ -15,7 +16,6 @@
 #include "drivers/pci-device.hh"
 
 #include "base/ena_com.h"
-#include "base/ena_eth_com.h"
 #include "ena_wr.hh"
 
 inline constexpr u16 ena_pci_vendor_id = 0x1d0f;
@@ -33,8 +33,6 @@ enum class ena_bar : int {
 inline constexpr u32 ena_mmio_disable_reg_read = BIT(0);
 inline constexpr unsigned ena_ctrl_msix_entry = 0;
 
-constexpr u16 ENA_IO_TXQ_IDX(u16 q) { return 2 * q; }
-constexpr u16 ENA_IO_RXQ_IDX(u16 q) { return 2 * q + 1; }
 // Both completion queues of pair q signal this MSI-X entry.
 constexpr unsigned ENA_IO_IRQ_IDX(u16 q) { return ena_ctrl_msix_entry + 1 + q; }
 
@@ -46,6 +44,12 @@ struct ena_adapter {
   // The admin interrupt (MSI-X entry 0) stays masked: the events are polled
   // (ena::poll_aenq()). The manager hands out the vectors of the queue pairs.
   std::unique_ptr<interrupt_manager> intr;
+
+  // The LLQ in the memory BAR. nullptr if the device does not take the entry
+  // layout post_send() writes; no queue pair can be created then.
+  u8 *llq = nullptr;
+  // LLQ entries the device takes between two doorbells, 0 if it has no limit.
+  u16 max_tx_burst = 0;
 
   u32 max_tx_ring_size;
   u32 max_rx_ring_size;
@@ -125,16 +129,16 @@ struct qp_attr {
 struct qp_irq {
   irq_handler handler;
   void *ctx;
-  // Both completion queues share the vector, so one of them reaches it.
-  ena_com_io_cq *io_cq;
+  // Both completion queues share the vector, so the unmask register of one
+  // of them reaches it.
+  volatile u32 *unmask_reg;
 
   // No moderation: the delays are 0 and are not updated.
-  void unmask() const {
-    ena_eth_io_intr_reg intr_reg;
+  static constexpr u32 unmask_value =
+      ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK |
+      ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_MASK;
 
-    ena_com_update_intr_reg(&intr_reg, 0, 0, true, true);
-    ena_com_unmask_intr(io_cq, &intr_reg);
-  }
+  void unmask() const { ena_shim_write32(unmask_value, unmask_reg); }
 
   void operator()() const {
     handler(ctx);
@@ -143,7 +147,8 @@ struct qp_irq {
 };
 
 // A Tx queue and an Rx queue with their completion queues, and the interrupt
-// the two completion queues share.
+// the two completion queues share. The pair holds all there is to know about
+// its queues: the driver keeps no table of them.
 struct qp {
   tx_queue tx;
   send_cq tx_cq;
@@ -152,14 +157,15 @@ struct qp {
   msix_vector *irq = nullptr;
 };
 
-// Creates queue pair `index`. With attr.irq the interrupt is registered and
-// unmasked before the call returns. Destroy with destroy_qp().
+// Creates a queue pair. `index` selects its MSI-X entry, so no two pairs that
+// exist at the same time share one. With attr.irq the interrupt is registered
+// and unmasked before the call returns. Destroy with destroy_qp().
 int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q);
 // Blocks until a running interrupt handler of the pair has returned.
-void destroy_qp(ena_adapter *adapter, u16 index, qp &q);
+void destroy_qp(ena_adapter *adapter, qp &q);
 
-// Spreads over Rx queues 0 to nr_rx_queues - 1, which must exist.
-int rss_init(ena_adapter *adapter, u16 nr_rx_queues);
+// Spreads over the given Rx queues of created pairs, round-robin.
+int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues);
 
 // Read through the admin queue.
 int get_basic_stats(ena_adapter *adapter, basic_stats &stats);

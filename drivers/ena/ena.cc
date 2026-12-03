@@ -34,6 +34,9 @@ constexpr const char *ena_host_version = "MiniOSv";
 /* max_wide_llq_depth of a device without the double-sized memory BAR. */
 constexpr u32 max_wide_llq_depth_unsupported = 0;
 
+/* More queue pairs than this are not used, whatever the device offers. */
+constexpr u32 max_io_queue_pairs = 128;
+
 /* What a queue without an interrupt gets as its MSI-X entry, as in the DPDK
  * driver.
  */
@@ -43,6 +46,15 @@ constexpr u32 msix_entry_none = std::numeric_limits<u32>::max();
 constexpr u32 max_msix_apic_id = std::numeric_limits<u8>::max();
 
 constinit std::array<ena_adapter *, 32> ena_adapters{};
+
+/* Runs an admin command and waits for its completion. */
+template <class Cmd, class Resp>
+int admin_exec(struct ena_com_dev *ena_dev, Cmd &cmd, Resp &resp) {
+  return ena_com_execute_admin_command(
+      &ena_dev->admin_queue, reinterpret_cast<ena_admin_aq_entry *>(&cmd),
+      sizeof(cmd), reinterpret_cast<ena_admin_acq_entry *>(&resp),
+      sizeof(resp));
+}
 
 /* Microsoft RSS verification key. The ENA HW interprets the key in reverse
  * byte order.
@@ -151,7 +163,7 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
     max_tx_queue_size = max_queue_ext->max_tx_cq_depth;
     adapter->max_tx_sgl_size = max_queue_ext->max_per_packet_tx_descs;
 
-    if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV) {
+    if (adapter->llq) {
       max_tx_queue_size = std::min<u32>(max_tx_queue_size, dev->max_llq_depth);
     } else {
       max_tx_queue_size =
@@ -164,7 +176,7 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
     max_tx_queue_size = max_queues->max_cq_depth;
     adapter->max_tx_sgl_size = max_queues->max_packet_tx_descs;
 
-    if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV) {
+    if (adapter->llq) {
       max_tx_queue_size = std::min<u32>(max_tx_queue_size, dev->max_llq_depth);
     } else {
       max_tx_queue_size =
@@ -176,8 +188,7 @@ int ena_calc_io_queue_size(struct ena_adapter *adapter,
   max_rx_queue_size = std::bit_floor(max_rx_queue_size);
   max_tx_queue_size = std::bit_floor(max_tx_queue_size);
 
-  if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV &&
-      ena_dev->llq_info.desc_list_entry_size == ena::llq_entry_size) {
+  if (adapter->llq) {
     if (dev->max_wide_llq_depth == max_wide_llq_depth_unsupported) {
       /* Devices that do not support the double-sized ENA memory BAR will
        * report max_wide_llq_depth as 0. In such case, driver halves the
@@ -291,61 +302,80 @@ err_mmio_read_less:
   return rc;
 }
 
-/* The Tx path writes large LLQ entries only (ena::llq_entry_size). */
-void set_default_llq_configurations(struct ena_llq_configurations *llq_config,
-                                    struct ena_admin_feature_llq_desc *llq) {
-  llq_config->llq_header_location = ENA_ADMIN_INLINE_HEADER;
-  llq_config->llq_stride_ctrl = ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY;
-  llq_config->llq_num_decs_before_header =
-      ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_2;
-
-  if (llq->entry_size_ctrl_supported & ENA_ADMIN_LIST_ENTRY_SIZE_256B) {
-    llq_config->llq_ring_entry_size = ENA_ADMIN_LIST_ENTRY_SIZE_256B;
-    llq_config->llq_ring_entry_size_value = 256;
-  } else {
-    ena_w("Device lacks large LLQ entries, no Tx queues can be created");
-    llq_config->llq_ring_entry_size = ENA_ADMIN_LIST_ENTRY_SIZE_128B;
-    llq_config->llq_ring_entry_size_value = 128;
-  }
-}
-
-int ena_set_queues_placement_policy(
-    struct ena_com_dev *ena_dev, void *dev_mem_base,
-    struct ena_admin_feature_llq_desc *llq,
-    struct ena_llq_configurations *llq_default_configurations) {
+/* Asks the device for the one LLQ entry layout post_send() writes
+ * (ena_wr.hh): [meta desc][tx desc][pushed header] in 256 bytes, further tx
+ * descs in entries of their own. There is no fallback, as nothing here could
+ * use another layout or a Tx queue in host memory.
+ */
+int ena_config_llq(struct ena_adapter *adapter, void *dev_mem_base,
+                   const struct ena_admin_feature_llq_desc *llq) {
+  static_assert(ena::llq_entry_size == 256);
+  static_assert(ena::llq_descs_before_header == 2);
+  struct ena_com_dev *ena_dev = &adapter->ena_dev;
+  struct ena_admin_set_feat_cmd cmd = {};
+  struct ena_admin_set_feat_resp resp;
   int rc;
 
-  if (!(ena_dev->supported_features & BIT(ENA_ADMIN_LLQ))) {
-    ena_i("LLQ is not supported. Fallback to host mode policy.");
-    ena_dev->tx_mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_HOST;
-    return 0;
+  if (!(ena_dev->supported_features & BIT(ENA_ADMIN_LLQ)) ||
+      !llq->max_llq_num) {
+    ena_w("LLQ is not supported");
+    return ENA_COM_UNSUPPORTED;
   }
 
   if (dev_mem_base == nullptr) {
     ena_e("LLQ is advertised as supported, but device doesn't expose mem bar");
-    ena_dev->tx_mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_HOST;
-    return 0;
+    return ENA_COM_UNSUPPORTED;
   }
 
-  rc = ena_com_config_dev_mode(ena_dev, llq, llq_default_configurations);
+  if (!(llq->header_location_ctrl_supported & ENA_ADMIN_INLINE_HEADER) ||
+      !(llq->descriptors_stride_ctrl_supported &
+        ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY) ||
+      !(llq->entry_size_ctrl_supported & ENA_ADMIN_LIST_ENTRY_SIZE_256B) ||
+      !(llq->desc_num_before_header_supported &
+        ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_2)) {
+    ena_w("Device lacks the LLQ layout, supported: header location 0x%x, "
+          "stride 0x%x, entry size 0x%x, descs before header 0x%x",
+          llq->header_location_ctrl_supported,
+          llq->descriptors_stride_ctrl_supported,
+          llq->entry_size_ctrl_supported,
+          llq->desc_num_before_header_supported);
+    return ENA_COM_UNSUPPORTED;
+  }
+
+  /* The driver provides only the enabled feature values to the device,
+   * which in turn, checks if they are supported.
+   */
+  cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
+  cmd.feat_common.feature_id = ENA_ADMIN_LLQ;
+
+  cmd.u.llq.header_location_ctrl_enabled = ENA_ADMIN_INLINE_HEADER;
+  cmd.u.llq.entry_size_ctrl_enabled = ENA_ADMIN_LIST_ENTRY_SIZE_256B;
+  cmd.u.llq.desc_num_before_header_enabled =
+      ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_2;
+  cmd.u.llq.descriptors_stride_ctrl_enabled =
+      ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY;
+
+  cmd.u.llq.accel_mode.u.set.enabled_flags =
+      BIT(ENA_ADMIN_DISABLE_META_CACHING) | BIT(ENA_ADMIN_LIMIT_TX_BURST);
+
+  rc = admin_exec(ena_dev, cmd, resp);
   if (unlikely(rc)) {
-    ena_w("Failed to config dev mode. Fallback to host mode policy.");
-    ena_dev->tx_mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_HOST;
-    return 0;
+    ena_e("Failed to set LLQ configurations: %d", rc);
+    return rc;
   }
 
-  /* Nothing to config, exit */
-  if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_HOST)
-    return 0;
-
-  ena_dev->mem_bar = dev_mem_base;
+  if (llq->accel_mode.u.get.supported_flags & BIT(ENA_ADMIN_LIMIT_TX_BURST))
+    adapter->max_tx_burst =
+        llq->accel_mode.u.get.max_tx_burst_size / ena::llq_entry_size;
+  adapter->llq = static_cast<u8 *>(dev_mem_base);
 
   return 0;
 }
 
 u32 ena_calc_max_io_queue_num(
-    struct ena_com_dev *ena_dev,
+    struct ena_adapter *adapter,
     struct ena_com_dev_get_features_ctx *get_feat_ctx) {
+  struct ena_com_dev *ena_dev = &adapter->ena_dev;
   u32 io_tx_sq_num, io_tx_cq_num, io_rx_num, max_num_io_queues;
 
   /* Regular queues capabilities */
@@ -364,10 +394,10 @@ u32 ena_calc_max_io_queue_num(
   }
 
   /* In case of LLQ use the llq number in the get feature cmd */
-  if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV)
+  if (adapter->llq)
     io_tx_sq_num = get_feat_ctx->llq.max_llq_num;
 
-  max_num_io_queues = std::min<u32>(ENA_MAX_NUM_IO_QUEUES, io_rx_num);
+  max_num_io_queues = std::min<u32>(max_io_queue_pairs, io_rx_num);
   max_num_io_queues = std::min<u32>(max_num_io_queues, io_tx_sq_num);
   max_num_io_queues = std::min<u32>(max_num_io_queues, io_tx_cq_num);
 
@@ -483,7 +513,6 @@ int ena_dev_init(struct ena_adapter *adapter) {
   pci::device *pci_dev = adapter->pci_dev;
   struct ena_com_dev *ena_dev = &adapter->ena_dev;
   struct ena_com_dev_get_features_ctx get_feat_ctx;
-  struct ena_llq_configurations llq_config;
   void *regs, *dev_mem_base;
   int rc;
 
@@ -506,22 +535,15 @@ int ena_dev_init(struct ena_adapter *adapter) {
     return rc;
   }
 
-  set_default_llq_configurations(&llq_config, &get_feat_ctx.llq);
-  rc = ena_set_queues_placement_policy(ena_dev, dev_mem_base, &get_feat_ctx.llq,
-                                       &llq_config);
-  if (unlikely(rc)) {
-    ena_e("Failed to set placement policy");
-    goto err_device_destroy;
-  }
-
-  if (ena_dev->tx_mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_HOST)
-    ena_w("Placement policy: Regular, no Tx queues can be created");
+  if (ena_config_llq(adapter, dev_mem_base, &get_feat_ctx.llq))
+    ena_w("No LLQ with %u byte entries, no queue pairs can be created",
+          ena::llq_entry_size);
   else
-    ena_i("Placement policy: Low latency, LLQ entry size %uB",
-          ena_dev->llq_info.desc_list_entry_size);
+    ena_i("LLQ with %u byte entries, Tx burst limit %u", ena::llq_entry_size,
+          adapter->max_tx_burst);
 
   adapter->max_num_io_queues =
-      ena_calc_max_io_queue_num(ena_dev, &get_feat_ctx);
+      ena_calc_max_io_queue_num(adapter, &get_feat_ctx);
   rc = ena_calc_io_queue_size(adapter, &get_feat_ctx);
   if (unlikely(rc != 0 || adapter->max_num_io_queues == 0)) {
     rc = -EFAULT;
@@ -674,44 +696,133 @@ void poll_aenq(ena_adapter *adapter) {
   ena_com_aenq_intr_handler(&adapter->ena_dev, adapter);
 }
 
+/* The ring indices are masked with depth - 1. */
+static bool valid_depth(u16 depth, u32 max_depth) {
+  return std::has_single_bit(depth) && depth <= max_depth;
+}
+
+/* A register the device names by its offset in the registers BAR. */
+static volatile u32 *io_reg(const ena_com_dev *dev, u32 offset) {
+  return reinterpret_cast<volatile u32 *>(dev->reg_bar + offset);
+}
+
+/* Allocates the ring and creates the queue. Only the pair's interrupt needs
+ * the unmask register.
+ */
 template <completion_desc Cdesc>
-static int create_queue(ena_com_dev *dev, struct ena_com_create_io_ctx *ctx,
-                        u32 max_depth, cq<Cdesc> &c) {
-  const struct ena_com_io_cq *io_cq;
+static int create_cq(ena_com_dev *dev, u16 depth, u32 msix_entry, cq<Cdesc> &c,
+                     volatile u32 **unmask_reg = nullptr) {
+  struct ena_admin_aq_create_cq_cmd cmd = {};
+  struct ena_admin_acq_create_cq_resp_desc resp;
+  dma_addr_t ring_addr;
+  void *ring;
   int rc;
 
-  /* The ring indices are masked with depth - 1. */
-  if (!std::has_single_bit(ctx->queue_size) || ctx->queue_size > max_depth)
-    return ENA_COM_INVAL;
+  ring = ena_shim_alloc_coherent(depth * sizeof(Cdesc),
+                                 ENA_CDESC_RING_SIZE_ALIGNMENT, &ring_addr);
+  if (!ring) {
+    ena_e("Cannot allocate a completion ring of %u entries", depth);
+    return ENA_COM_NO_MEM;
+  }
 
-  rc = ena_com_create_io_queue(dev, ctx);
+  cmd.aq_common_descriptor.opcode = ENA_ADMIN_CREATE_CQ;
+  cmd.cq_caps_1 = ENA_ADMIN_AQ_CREATE_CQ_CMD_INTERRUPT_MODE_ENABLED_MASK;
+  cmd.cq_caps_2 = (sizeof(Cdesc) / sizeof(u32)) &
+                  ENA_ADMIN_AQ_CREATE_CQ_CMD_CQ_ENTRY_SIZE_WORDS_MASK;
+  cmd.cq_depth = depth;
+  cmd.msix_vector = msix_entry;
+
+  rc = ena_com_mem_addr_set(dev, &cmd.cq_ba, ring_addr);
+  if (!rc)
+    rc = admin_exec(dev, cmd, resp);
   if (rc) {
-    ena_e("Failed to create IO queue (qid:%d), rc: %d", ctx->qid, rc);
+    ena_e("Failed to create IO CQ, rc: %d", rc);
+    ena_shim_free_coherent(ring);
     return rc;
   }
 
-  io_cq = &dev->io_cq_queues[ctx->qid];
-  assert(io_cq->cdesc_entry_size_in_bytes == sizeof(Cdesc));
-  c = {
-      .ring = reinterpret_cast<const Cdesc *>(io_cq->cdesc_addr.virt_addr),
-      .head = {.depth = ctx->queue_size},
-  };
+  c = {.ring = static_cast<const Cdesc *>(ring),
+       .head = {.depth = depth},
+       .idx = resp.cq_idx};
+  if (unmask_reg)
+    *unmask_reg = io_reg(dev, resp.cq_interrupt_unmask_register_offset);
   return 0;
 }
 
-static int create_tx_queue(ena_adapter *adapter, u16 index, u16 depth,
-                           u32 msix_entry, tx_queue &q, send_cq &c) {
-  ena_com_dev *dev = &adapter->ena_dev;
-  struct ena_com_create_io_ctx ctx = {};
-  const u16 max_burst = dev->llq_info.max_entries_in_tx_burst;
-  const struct ena_com_io_sq *io_sq;
+template <completion_desc Cdesc>
+static void destroy_cq(ena_com_dev *dev, cq<Cdesc> &c) {
+  struct ena_admin_aq_destroy_cq_cmd cmd = {};
+  struct ena_admin_acq_destroy_cq_resp_desc resp;
   int rc;
 
-  /* post_send() writes this LLQ layout and no other. */
-  if (dev->tx_mem_queue_type != ENA_ADMIN_PLACEMENT_POLICY_DEV ||
-      dev->llq_info.desc_list_entry_size != llq_entry_size ||
-      dev->llq_info.descs_num_before_header != llq_descs_before_header ||
-      dev->llq_info.desc_stride_ctrl != ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY)
+  cmd.aq_common_descriptor.opcode = ENA_ADMIN_DESTROY_CQ;
+  cmd.cq_idx = c.idx;
+
+  rc = admin_exec(dev, cmd, resp);
+  if (rc && rc != ENA_COM_NO_DEVICE)
+    ena_e("Failed to destroy IO CQ, rc: %d", rc);
+
+  ena_shim_free_coherent(const_cast<Cdesc *>(c.ring));
+  c.ring = nullptr;
+}
+
+/* Creates a submission queue that completes into CQ `cq_idx`. With host
+ * placement its ring is at `ring_addr`, with device placement it is an LLQ.
+ */
+static int create_sq(ena_com_dev *dev, ena_admin_sq_direction direction,
+                     ena_admin_placement_policy_type placement,
+                     dma_addr_t ring_addr, u16 depth, u16 cq_idx,
+                     ena_admin_acq_create_sq_resp_desc &resp) {
+  struct ena_admin_aq_create_sq_cmd cmd = {};
+  int rc = 0;
+
+  cmd.aq_common_descriptor.opcode = ENA_ADMIN_CREATE_SQ;
+  cmd.sq_identity =
+      ENA_FIELD_PREP(direction, ENA_ADMIN_AQ_CREATE_SQ_CMD_SQ_DIRECTION_MASK,
+                     ENA_ADMIN_AQ_CREATE_SQ_CMD_SQ_DIRECTION_SHIFT);
+  cmd.sq_caps_2 =
+      (placement & ENA_ADMIN_AQ_CREATE_SQ_CMD_PLACEMENT_POLICY_MASK) |
+      ENA_FIELD_PREP(ENA_ADMIN_COMPLETION_POLICY_DESC,
+                     ENA_ADMIN_AQ_CREATE_SQ_CMD_COMPLETION_POLICY_MASK,
+                     ENA_ADMIN_AQ_CREATE_SQ_CMD_COMPLETION_POLICY_SHIFT);
+  cmd.sq_caps_3 = ENA_ADMIN_AQ_CREATE_SQ_CMD_IS_PHYSICALLY_CONTIGUOUS_MASK;
+  cmd.cq_idx = cq_idx;
+  cmd.sq_depth = depth;
+
+  if (placement == ENA_ADMIN_PLACEMENT_POLICY_HOST)
+    rc = ena_com_mem_addr_set(dev, &cmd.sq_ba, ring_addr);
+  if (!rc)
+    rc = admin_exec(dev, cmd, resp);
+  if (rc)
+    ena_e("Failed to create IO SQ, rc: %d", rc);
+  return rc;
+}
+
+static void destroy_sq(ena_com_dev *dev, ena_admin_sq_direction direction,
+                       const sq &q) {
+  struct ena_admin_aq_destroy_sq_cmd cmd = {};
+  struct ena_admin_acq_destroy_sq_resp_desc resp;
+  int rc;
+
+  cmd.aq_common_descriptor.opcode = ENA_ADMIN_DESTROY_SQ;
+  cmd.sq.sq_identity = ENA_FIELD_PREP(direction, ENA_ADMIN_SQ_SQ_DIRECTION_MASK,
+                                      ENA_ADMIN_SQ_SQ_DIRECTION_SHIFT);
+  cmd.sq.sq_idx = q.idx;
+
+  rc = admin_exec(dev, cmd, resp);
+  if (rc && rc != ENA_COM_NO_DEVICE)
+    ena_e("Failed to destroy IO SQ, rc: %d", rc);
+}
+
+static int create_tx_queue(ena_adapter *adapter, u16 depth, u32 msix_entry,
+                           tx_queue &q, send_cq &c, volatile u32 **unmask_reg) {
+  ena_com_dev *dev = &adapter->ena_dev;
+  struct ena_admin_acq_create_sq_resp_desc resp;
+  const u16 max_burst = adapter->max_tx_burst;
+  int rc;
+
+  /* post_send() writes the LLQ layout the probe asks for and no other. */
+  if (!adapter->llq)
     return ENA_COM_UNSUPPORTED;
 
   /* A send of kMaxSGLLen segments: its tx descs and the meta desc must be
@@ -724,52 +835,87 @@ static int create_tx_queue(ena_adapter *adapter, u16 index, u16 depth,
     return ENA_COM_UNSUPPORTED;
   }
 
-  ctx.mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_DEV;
-  ctx.direction = ENA_COM_IO_QUEUE_DIRECTION_TX;
-  ctx.queue_size = depth;
-  ctx.qid = ENA_IO_TXQ_IDX(index);
-  ctx.msix_vector = msix_entry;
+  if (!valid_depth(depth, adapter->max_tx_ring_size))
+    return ENA_COM_INVAL;
 
-  rc = create_queue(dev, &ctx, adapter->max_tx_ring_size, c);
+  rc = create_cq(dev, depth, msix_entry, c, unmask_reg);
   if (rc)
     return rc;
 
-  io_sq = &dev->io_sq_queues[ctx.qid];
-  q = tx_queue{{.db = io_sq->db_addr, .tail = {.depth = depth}},
-               io_sq->desc_addr.pbuf_dev_addr,
+  /* The ring is the device's: the LLQ in the memory BAR. */
+  rc = create_sq(dev, ENA_ADMIN_SQ_DIRECTION_TX, ENA_ADMIN_PLACEMENT_POLICY_DEV,
+                 0, depth, c.idx, resp);
+  if (rc) {
+    destroy_cq(dev, c);
+    return rc;
+  }
+
+  q = tx_queue{{.db = io_reg(dev, resp.sq_doorbell_offset),
+                .tail = {.depth = depth},
+                .idx = resp.sq_idx},
+               adapter->llq + resp.llq_descriptors_offset,
                max_burst};
   return 0;
 }
 
-static int create_rx_queue(ena_adapter *adapter, u16 index, u16 depth,
-                           u32 msix_entry, rx_queue &q, recv_cq &c) {
-  ena_com_dev *dev = &adapter->ena_dev;
-  struct ena_com_create_io_ctx ctx = {};
-  const struct ena_com_io_sq *io_sq;
-  int rc;
-
-  ctx.mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_HOST;
-  ctx.direction = ENA_COM_IO_QUEUE_DIRECTION_RX;
-  ctx.queue_size = depth;
-  ctx.qid = ENA_IO_RXQ_IDX(index);
-  ctx.msix_vector = msix_entry;
-
-  rc = create_queue(dev, &ctx, adapter->max_rx_ring_size, c);
-  if (rc)
-    return rc;
-
-  io_sq = &dev->io_sq_queues[ctx.qid];
-  q = rx_queue{
-      {.db = io_sq->db_addr, .tail = {.depth = depth}},
-      reinterpret_cast<ena_eth_io_rx_desc *>(io_sq->desc_addr.virt_addr)};
-  return 0;
+static void destroy_tx_queue(ena_com_dev *dev, tx_queue &q, send_cq &c) {
+  destroy_sq(dev, ENA_ADMIN_SQ_DIRECTION_TX, q);
+  destroy_cq(dev, c);
 }
 
-/* Binds the pair's MSI-X entry to a vector that runs `irq`. The entry stays
- * masked.
+static int create_rx_queue(ena_adapter *adapter, u16 depth, u32 msix_entry,
+                           rx_queue &q, recv_cq &c) {
+  ena_com_dev *dev = &adapter->ena_dev;
+  struct ena_admin_acq_create_sq_resp_desc resp;
+  dma_addr_t ring_addr;
+  void *ring;
+  int rc;
+
+  if (!valid_depth(depth, adapter->max_rx_ring_size))
+    return ENA_COM_INVAL;
+
+  ring = ena_shim_alloc_coherent(depth * sizeof(ena_eth_io_rx_desc),
+                                 ENA_CACHE_LINE_SIZE, &ring_addr);
+  if (!ring) {
+    ena_e("Cannot allocate an Rx ring of %u entries", depth);
+    return ENA_COM_NO_MEM;
+  }
+
+  rc = create_cq(dev, depth, msix_entry, c);
+  if (rc)
+    goto err_free_ring;
+
+  rc =
+      create_sq(dev, ENA_ADMIN_SQ_DIRECTION_RX, ENA_ADMIN_PLACEMENT_POLICY_HOST,
+                ring_addr, depth, c.idx, resp);
+  if (rc)
+    goto err_destroy_cq;
+
+  q = rx_queue{{.db = io_reg(dev, resp.sq_doorbell_offset),
+                .tail = {.depth = depth},
+                .idx = resp.sq_idx},
+               static_cast<ena_eth_io_rx_desc *>(ring)};
+  return 0;
+
+err_destroy_cq:
+  destroy_cq(dev, c);
+err_free_ring:
+  ena_shim_free_coherent(ring);
+  return rc;
+}
+
+static void destroy_rx_queue(ena_com_dev *dev, rx_queue &q, recv_cq &c) {
+  destroy_sq(dev, ENA_ADMIN_SQ_DIRECTION_RX, q);
+  destroy_cq(dev, c);
+  ena_shim_free_coherent(q.ring);
+  q.ring = nullptr;
+}
+
+/* Binds the pair's MSI-X entry to a vector. The entry stays masked and the
+ * vector has no handler yet.
  */
 static int request_io_irq(ena_adapter *adapter, u16 index, sched::cpu *cpu,
-                          const qp_irq &irq, msix_vector *&vector) {
+                          msix_vector *&vector) {
   const unsigned entry = ENA_IO_IRQ_IDX(index);
 
   if (entry >= adapter->pci_dev->msix_get_num_entries()) {
@@ -785,7 +931,6 @@ static int request_io_irq(ena_adapter *adapter, u16 index, sched::cpu *cpu,
   if (vectors.empty())
     return ENA_COM_NO_SPACE;
 
-  adapter->intr->assign_isr(vectors.front(), irq);
   if (!adapter->intr->setup_entry(entry, vectors.front())) {
     adapter->intr->free_vectors(vectors);
     return -EIO;
@@ -801,41 +946,42 @@ static int request_io_irq(ena_adapter *adapter, u16 index, sched::cpu *cpu,
 int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
   ena_com_dev *dev = &adapter->ena_dev;
   u32 msix_entry = msix_entry_none;
+  volatile u32 *unmask_reg;
   int rc;
 
   if (index >= adapter->max_num_io_queues)
     return ENA_COM_INVAL;
 
-  /* As in Linux' ena_unmask_interrupt(), the Tx CQ reaches the vector. */
-  qp_irq irq{attr.irq, attr.irq_ctx, &dev->io_cq_queues[ENA_IO_TXQ_IDX(index)]};
-
   q.irq = nullptr;
   if (attr.irq) {
-    rc = request_io_irq(adapter, index, attr.irq_cpu, irq, q.irq);
+    rc = request_io_irq(adapter, index, attr.irq_cpu, q.irq);
     if (rc)
       return rc;
     msix_entry = ENA_IO_IRQ_IDX(index);
   }
 
-  rc =
-      create_tx_queue(adapter, index, attr.tx_depth, msix_entry, q.tx, q.tx_cq);
+  /* As in Linux' ena_unmask_interrupt(), the Tx CQ reaches the vector. */
+  rc = create_tx_queue(adapter, attr.tx_depth, msix_entry, q.tx, q.tx_cq,
+                       &unmask_reg);
   if (rc)
     goto err_free_irq;
 
-  rc =
-      create_rx_queue(adapter, index, attr.rx_depth, msix_entry, q.rx, q.rx_cq);
+  rc = create_rx_queue(adapter, attr.rx_depth, msix_entry, q.rx, q.rx_cq);
   if (rc)
     goto err_destroy_tx;
 
   /* The pair is complete, so the handler may run from here on. */
   if (q.irq) {
+    const qp_irq irq{attr.irq, attr.irq_ctx, unmask_reg};
+
+    adapter->intr->assign_isr(q.irq, irq);
     irq.unmask();
     q.irq->msix_unmask_entries();
   }
   return 0;
 
 err_destroy_tx:
-  ena_com_destroy_io_queue(dev, ENA_IO_TXQ_IDX(index));
+  destroy_tx_queue(dev, q.tx, q.tx_cq);
 err_free_irq:
   if (q.irq) {
     adapter->intr->free_vectors({q.irq});
@@ -844,7 +990,7 @@ err_free_irq:
   return rc;
 }
 
-void destroy_qp(ena_adapter *adapter, u16 index, qp &q) {
+void destroy_qp(ena_adapter *adapter, qp &q) {
   ena_com_dev *dev = &adapter->ena_dev;
 
   /* The handler uses the queues and unmasks, so it is stopped first.
@@ -855,8 +1001,8 @@ void destroy_qp(ena_adapter *adapter, u16 index, qp &q) {
     osv::rcu_synchronize();
   }
 
-  ena_com_destroy_io_queue(dev, ENA_IO_TXQ_IDX(index));
-  ena_com_destroy_io_queue(dev, ENA_IO_RXQ_IDX(index));
+  destroy_tx_queue(dev, q.tx, q.tx_cq);
+  destroy_rx_queue(dev, q.rx, q.rx_cq);
 
   if (q.irq) {
     adapter->intr->free_vectors({q.irq});
@@ -864,16 +1010,16 @@ void destroy_qp(ena_adapter *adapter, u16 index, qp &q) {
   }
 }
 
-int rss_init(ena_adapter *adapter, u16 nr_rx_queues) {
+int rss_init(ena_adapter *adapter, std::span<const rx_queue *const> rx_queues) {
   ena_com_dev *dev = &adapter->ena_dev;
   int rc;
 
-  if (!nr_rx_queues)
+  if (rx_queues.empty())
     return ENA_COM_INVAL;
 
   for (unsigned int i = 0; i < 1u << dev->rss.tbl_log_size; i++) {
-    rc = ena_com_indirect_table_fill_entry(dev, i,
-                                           ENA_IO_RXQ_IDX(i % nr_rx_queues));
+    rc = ena_com_indirect_table_fill_entry(
+        dev, i, rx_queues[i % rx_queues.size()]->idx);
     if (unlikely(rc != 0)) {
       ena_e("Failed to fill indirection table entry %u", i);
       return rc;

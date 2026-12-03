@@ -700,14 +700,12 @@ struct irq_probe {
 void test_qp_irq() {
   section("a queue pair interrupt runs its handler, then unmasks");
   irq_probe probe;
-  ena_com_io_cq io_cq{};
-  io_cq.unmask_reg = &probe.unmask_reg;
   ena::qp_irq irq{[](void *ctx) {
                     auto *p = static_cast<irq_probe *>(ctx);
                     p->seen_by_handler = p->unmask_reg;
                     ++p->calls;
                   },
-                  &probe, &io_cq};
+                  &probe, &probe.unmask_reg};
 
   // The unmask carries no delays and marks them as not updated.
   constexpr u32 unmask =

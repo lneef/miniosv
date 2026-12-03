@@ -64,9 +64,9 @@ struct ena_com_stats_ctx {
   struct ena_admin_acq_get_stats_resp get_resp;
 };
 
-static int ena_com_mem_addr_set(struct ena_com_dev *ena_dev,
-                                struct ena_common_mem_addr *ena_addr,
-                                dma_addr_t addr) {
+int ena_com_mem_addr_set(struct ena_com_dev *ena_dev,
+                         struct ena_common_mem_addr *ena_addr,
+                         dma_addr_t addr) {
   if (unlikely((addr & GENMASK_ULL(ena_dev->dma_addr_bits - 1, 0)) != addr)) {
     ena_trc_err(ena_dev,
                 "DMA address has more bits than the device supports\n");
@@ -290,84 +290,6 @@ static struct ena_comp_ctx *ena_com_submit_admin_cmd(
   return comp_ctx;
 }
 
-static int ena_com_init_io_sq(struct ena_com_dev *ena_dev,
-                              struct ena_com_create_io_ctx *ctx,
-                              struct ena_com_io_sq *io_sq) {
-  size_t size;
-
-  memset(&io_sq->desc_addr, 0x0, sizeof(io_sq->desc_addr));
-
-  io_sq->desc_entry_size = (io_sq->direction == ENA_COM_IO_QUEUE_DIRECTION_TX)
-                               ? sizeof(struct ena_eth_io_tx_desc)
-                               : sizeof(struct ena_eth_io_rx_desc);
-
-  size = io_sq->desc_entry_size * io_sq->q_depth;
-  io_sq->bus = ena_dev->bus;
-
-  if (io_sq->mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_HOST) {
-    ENA_MEM_ALLOC_COHERENT_NODE(ena_dev->dmadev, size,
-                                io_sq->desc_addr.virt_addr,
-                                io_sq->desc_addr.phys_addr,
-                                io_sq->desc_addr.mem_handle, ctx->numa_node);
-    if (!io_sq->desc_addr.virt_addr) {
-      ENA_MEM_ALLOC_COHERENT(ena_dev->dmadev, size, io_sq->desc_addr.virt_addr,
-                             io_sq->desc_addr.phys_addr,
-                             io_sq->desc_addr.mem_handle);
-    }
-
-    if (unlikely(!io_sq->desc_addr.virt_addr)) {
-      ena_trc_err(ena_dev, "Memory allocation failed\n");
-      return ENA_COM_NO_MEM;
-    }
-  }
-
-  memcpy(&io_sq->llq_info, &ena_dev->llq_info, sizeof(io_sq->llq_info));
-
-  io_sq->tail = 0;
-  io_sq->next_to_comp = 0;
-  io_sq->phase = 1;
-
-  return 0;
-}
-
-static int ena_com_init_io_cq(struct ena_com_dev *ena_dev,
-                              struct ena_com_create_io_ctx *ctx,
-                              struct ena_com_io_cq *io_cq) {
-  size_t size;
-
-  memset(&io_cq->cdesc_addr, 0x0, sizeof(io_cq->cdesc_addr));
-
-  /* Use the basic completion descriptor for Rx */
-  io_cq->cdesc_entry_size_in_bytes =
-      (io_cq->direction == ENA_COM_IO_QUEUE_DIRECTION_TX)
-          ? sizeof(struct ena_eth_io_tx_cdesc)
-          : sizeof(struct ena_eth_io_rx_cdesc_base);
-
-  size = io_cq->cdesc_entry_size_in_bytes * io_cq->q_depth;
-  io_cq->bus = ena_dev->bus;
-
-  ENA_MEM_ALLOC_COHERENT_NODE_ALIGNED(
-      ena_dev->dmadev, size, io_cq->cdesc_addr.virt_addr,
-      io_cq->cdesc_addr.phys_addr, io_cq->cdesc_addr.mem_handle, ctx->numa_node,
-      ENA_CDESC_RING_SIZE_ALIGNMENT);
-  if (!io_cq->cdesc_addr.virt_addr) {
-    ENA_MEM_ALLOC_COHERENT_ALIGNED(
-        ena_dev->dmadev, size, io_cq->cdesc_addr.virt_addr,
-        io_cq->cdesc_addr.phys_addr, io_cq->cdesc_addr.mem_handle,
-        ENA_CDESC_RING_SIZE_ALIGNMENT);
-  }
-
-  if (unlikely(!io_cq->cdesc_addr.virt_addr)) {
-    ena_trc_err(ena_dev, "Memory allocation failed\n");
-    return ENA_COM_NO_MEM;
-  }
-
-  io_cq->phase = 1;
-  io_cq->head = 0;
-
-  return 0;
-}
-
 static void
 ena_com_handle_single_admin_completion(struct ena_com_admin_queue *admin_queue,
                                        struct ena_admin_acq_entry *cqe) {
@@ -508,169 +430,6 @@ err:
   return ret;
 }
 
-/*
- * Set the LLQ configurations of the firmware
- *
- * The driver provides only the enabled feature values to the device,
- * which in turn, checks if they are supported.
- */
-static int ena_com_set_llq(struct ena_com_dev *ena_dev) {
-  struct ena_com_admin_queue *admin_queue;
-  struct ena_admin_set_feat_cmd cmd;
-  struct ena_admin_set_feat_resp resp;
-  struct ena_com_llq_info *llq_info = &ena_dev->llq_info;
-  int ret;
-
-  memset(&cmd, 0x0, sizeof(cmd));
-  admin_queue = &ena_dev->admin_queue;
-
-  cmd.aq_common_descriptor.opcode = ENA_ADMIN_SET_FEATURE;
-  cmd.feat_common.feature_id = ENA_ADMIN_LLQ;
-
-  cmd.u.llq.header_location_ctrl_enabled = llq_info->header_location_ctrl;
-  cmd.u.llq.entry_size_ctrl_enabled = llq_info->desc_list_entry_size_ctrl;
-  cmd.u.llq.desc_num_before_header_enabled = llq_info->descs_num_before_header;
-  cmd.u.llq.descriptors_stride_ctrl_enabled = llq_info->desc_stride_ctrl;
-
-  cmd.u.llq.accel_mode.u.set.enabled_flags =
-      BIT(ENA_ADMIN_DISABLE_META_CACHING) | BIT(ENA_ADMIN_LIMIT_TX_BURST);
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&cmd, sizeof(cmd),
-      (struct ena_admin_acq_entry *)&resp, sizeof(resp));
-
-  if (unlikely(ret))
-    ena_trc_err(ena_dev, "Failed to set LLQ configurations: %d\n", ret);
-
-  return ret;
-}
-
-static int
-ena_com_config_llq_info(struct ena_com_dev *ena_dev,
-                        struct ena_admin_feature_llq_desc *llq_features,
-                        struct ena_llq_configurations *llq_default_cfg) {
-  struct ena_com_llq_info *llq_info = &ena_dev->llq_info;
-  struct ena_admin_accel_mode_get llq_accel_mode_get;
-  u16 supported_feat;
-  int rc;
-
-  memset(llq_info, 0, sizeof(*llq_info));
-
-  supported_feat = llq_features->header_location_ctrl_supported;
-
-  if (likely(supported_feat & llq_default_cfg->llq_header_location)) {
-    llq_info->header_location_ctrl = llq_default_cfg->llq_header_location;
-  } else {
-    ena_trc_err(ena_dev, "Invalid header location control, supported: 0x%x\n",
-                supported_feat);
-    return ENA_COM_INVAL;
-  }
-
-  if (likely(llq_info->header_location_ctrl == ENA_ADMIN_INLINE_HEADER)) {
-    supported_feat = llq_features->descriptors_stride_ctrl_supported;
-    if (likely(supported_feat & llq_default_cfg->llq_stride_ctrl)) {
-      llq_info->desc_stride_ctrl = llq_default_cfg->llq_stride_ctrl;
-    } else {
-      if (supported_feat & ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY) {
-        llq_info->desc_stride_ctrl = ENA_ADMIN_MULTIPLE_DESCS_PER_ENTRY;
-      } else if (supported_feat & ENA_ADMIN_SINGLE_DESC_PER_ENTRY) {
-        llq_info->desc_stride_ctrl = ENA_ADMIN_SINGLE_DESC_PER_ENTRY;
-      } else {
-        ena_trc_err(ena_dev, "Invalid desc_stride_ctrl, supported: 0x%x\n",
-                    supported_feat);
-        return ENA_COM_INVAL;
-      }
-
-      ena_trc_err(ena_dev,
-                  "Default llq stride ctrl is not supported, performing "
-                  "fallback, default: 0x%x, supported: 0x%x, used: 0x%x\n",
-                  llq_default_cfg->llq_stride_ctrl, supported_feat,
-                  llq_info->desc_stride_ctrl);
-    }
-  } else {
-    llq_info->desc_stride_ctrl = 0;
-  }
-
-  supported_feat = llq_features->entry_size_ctrl_supported;
-  if (likely(supported_feat & llq_default_cfg->llq_ring_entry_size)) {
-    llq_info->desc_list_entry_size_ctrl = llq_default_cfg->llq_ring_entry_size;
-    llq_info->desc_list_entry_size = llq_default_cfg->llq_ring_entry_size_value;
-  } else {
-    if (supported_feat & ENA_ADMIN_LIST_ENTRY_SIZE_128B) {
-      llq_info->desc_list_entry_size_ctrl = ENA_ADMIN_LIST_ENTRY_SIZE_128B;
-      llq_info->desc_list_entry_size = 128;
-    } else if (supported_feat & ENA_ADMIN_LIST_ENTRY_SIZE_192B) {
-      llq_info->desc_list_entry_size_ctrl = ENA_ADMIN_LIST_ENTRY_SIZE_192B;
-      llq_info->desc_list_entry_size = 192;
-    } else if (supported_feat & ENA_ADMIN_LIST_ENTRY_SIZE_256B) {
-      llq_info->desc_list_entry_size_ctrl = ENA_ADMIN_LIST_ENTRY_SIZE_256B;
-      llq_info->desc_list_entry_size = 256;
-    } else {
-      ena_trc_err(ena_dev, "Invalid entry_size_ctrl, supported: 0x%x\n",
-                  supported_feat);
-      return ENA_COM_INVAL;
-    }
-
-    ena_trc_err(ena_dev,
-                "Default llq ring entry size is not supported, performing "
-                "fallback, default: 0x%x, supported: 0x%x, used: 0x%x\n",
-                llq_default_cfg->llq_ring_entry_size, supported_feat,
-                llq_info->desc_list_entry_size);
-  }
-  if (unlikely(llq_info->desc_list_entry_size & 0x7)) {
-    /* The desc list entry size should be whole multiply of 8
-     * This requirement comes from __iowrite64_copy()
-     */
-    ena_trc_err(ena_dev, "Illegal entry size %d\n",
-                llq_info->desc_list_entry_size);
-    return ENA_COM_INVAL;
-  }
-
-  supported_feat = llq_features->desc_num_before_header_supported;
-  if (likely(supported_feat & llq_default_cfg->llq_num_decs_before_header)) {
-    llq_info->descs_num_before_header =
-        llq_default_cfg->llq_num_decs_before_header;
-  } else {
-    if (supported_feat & ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_2) {
-      llq_info->descs_num_before_header =
-          ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_2;
-    } else if (supported_feat & ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_1) {
-      llq_info->descs_num_before_header =
-          ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_1;
-    } else if (supported_feat & ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_4) {
-      llq_info->descs_num_before_header =
-          ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_4;
-    } else if (supported_feat & ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_8) {
-      llq_info->descs_num_before_header =
-          ENA_ADMIN_LLQ_NUM_DESCS_BEFORE_HEADER_8;
-    } else {
-      ena_trc_err(ena_dev, "Invalid descs_num_before_header, supported: 0x%x\n",
-                  supported_feat);
-      return ENA_COM_INVAL;
-    }
-
-    ena_trc_err(
-        ena_dev,
-        "Default llq num descs before header is not supported, performing "
-        "fallback, default: 0x%x, supported: 0x%x, used: 0x%x\n",
-        llq_default_cfg->llq_num_decs_before_header, supported_feat,
-        llq_info->descs_num_before_header);
-  }
-  /* Check for accelerated queue supported */
-  llq_accel_mode_get = llq_features->accel_mode.u.get;
-
-  if (llq_accel_mode_get.supported_flags & BIT(ENA_ADMIN_LIMIT_TX_BURST))
-    llq_info->max_entries_in_tx_burst =
-        llq_accel_mode_get.max_tx_burst_size /
-        llq_default_cfg->llq_ring_entry_size_value;
-
-  rc = ena_com_set_llq(ena_dev);
-  if (unlikely(rc))
-    ena_trc_err(ena_dev, "Cannot set LLQ configuration: %d\n", rc);
-
-  return rc;
-}
-
 /* This method read the hardware device register through posting writes
  * and waiting for response
  * On timeout the function will return ENA_MMIO_READ_TIMEOUT
@@ -730,65 +489,6 @@ err:
   ENA_SPINLOCK_UNLOCK(mmio_read->lock, flags);
 
   return ret;
-}
-
-static int ena_com_destroy_io_sq(struct ena_com_dev *ena_dev,
-                                 struct ena_com_io_sq *io_sq) {
-  struct ena_com_admin_queue *admin_queue = &ena_dev->admin_queue;
-  struct ena_admin_aq_destroy_sq_cmd destroy_cmd;
-  struct ena_admin_acq_destroy_sq_resp_desc destroy_resp;
-  u8 direction;
-  int ret;
-
-  memset(&destroy_cmd, 0x0, sizeof(destroy_cmd));
-
-  if (io_sq->direction == ENA_COM_IO_QUEUE_DIRECTION_TX)
-    direction = ENA_ADMIN_SQ_DIRECTION_TX;
-  else
-    direction = ENA_ADMIN_SQ_DIRECTION_RX;
-
-  destroy_cmd.sq.sq_identity |=
-      ENA_FIELD_PREP(direction, ENA_ADMIN_SQ_SQ_DIRECTION_MASK,
-                     ENA_ADMIN_SQ_SQ_DIRECTION_SHIFT);
-
-  destroy_cmd.sq.sq_idx = io_sq->idx;
-  destroy_cmd.aq_common_descriptor.opcode = ENA_ADMIN_DESTROY_SQ;
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&destroy_cmd,
-      sizeof(destroy_cmd), (struct ena_admin_acq_entry *)&destroy_resp,
-      sizeof(destroy_resp));
-
-  if (unlikely(ret && (ret != ENA_COM_NO_DEVICE)))
-    ena_trc_err(ena_dev, "Failed to destroy io sq error: %d\n", ret);
-
-  return ret;
-}
-
-static void ena_com_io_queue_free(struct ena_com_dev *ena_dev,
-                                  struct ena_com_io_sq *io_sq,
-                                  struct ena_com_io_cq *io_cq) {
-  size_t size;
-
-  if (io_cq->cdesc_addr.virt_addr) {
-    size = io_cq->cdesc_entry_size_in_bytes * io_cq->q_depth;
-
-    ENA_MEM_FREE_COHERENT(ena_dev->dmadev, size, io_cq->cdesc_addr.virt_addr,
-                          io_cq->cdesc_addr.phys_addr,
-                          io_cq->cdesc_addr.mem_handle);
-
-    io_cq->cdesc_addr.virt_addr = NULL;
-  }
-
-  if (io_sq->desc_addr.virt_addr) {
-    size = io_sq->desc_entry_size * io_sq->q_depth;
-
-    ENA_MEM_FREE_COHERENT(ena_dev->dmadev, size, io_sq->desc_addr.virt_addr,
-                          io_sq->desc_addr.phys_addr,
-                          io_sq->desc_addr.mem_handle);
-
-    io_sq->desc_addr.virt_addr = NULL;
-  }
 }
 
 static int wait_for_reset_state(struct ena_com_dev *ena_dev, u32 timeout,
@@ -968,27 +668,14 @@ static int ena_com_indirect_table_allocate(struct ena_com_dev *ena_dev) {
   ENA_MEM_ALLOC_COHERENT(ena_dev->dmadev, tbl_size, rss->rss_ind_tbl,
                          rss->rss_ind_tbl_dma_addr,
                          rss->rss_ind_tbl_mem_handle);
-  if (unlikely(!rss->rss_ind_tbl))
-    goto mem_err1;
-
-  tbl_size = (1ULL << log_size) * sizeof(u16);
-  rss->host_rss_ind_tbl = ENA_MEM_ALLOC(ena_dev->dmadev, tbl_size);
-  if (unlikely(!rss->host_rss_ind_tbl))
-    goto mem_err2;
+  if (unlikely(!rss->rss_ind_tbl)) {
+    rss->tbl_log_size = 0;
+    return ENA_COM_NO_MEM;
+  }
 
   rss->tbl_log_size = log_size;
 
   return 0;
-
-mem_err2:
-  tbl_size = (1ULL << log_size) * sizeof(struct ena_admin_rss_ind_table_entry);
-
-  ENA_MEM_FREE_COHERENT(ena_dev->dmadev, tbl_size, rss->rss_ind_tbl,
-                        rss->rss_ind_tbl_dma_addr, rss->rss_ind_tbl_mem_handle);
-  rss->rss_ind_tbl = NULL;
-mem_err1:
-  rss->tbl_log_size = 0;
-  return ENA_COM_NO_MEM;
 }
 
 static void ena_com_indirect_table_destroy(struct ena_com_dev *ena_dev) {
@@ -1001,103 +688,6 @@ static void ena_com_indirect_table_destroy(struct ena_com_dev *ena_dev) {
                           rss->rss_ind_tbl_dma_addr,
                           rss->rss_ind_tbl_mem_handle);
   rss->rss_ind_tbl = NULL;
-
-  if (rss->host_rss_ind_tbl)
-    ENA_MEM_FREE(ena_dev->dmadev, rss->host_rss_ind_tbl,
-                 ((1ULL << rss->tbl_log_size) * sizeof(u16)));
-  rss->host_rss_ind_tbl = NULL;
-}
-
-static int ena_com_create_io_sq(struct ena_com_dev *ena_dev,
-                                struct ena_com_io_sq *io_sq, u16 cq_idx) {
-  struct ena_com_admin_queue *admin_queue = &ena_dev->admin_queue;
-  struct ena_admin_aq_create_sq_cmd create_cmd;
-  struct ena_admin_acq_create_sq_resp_desc cmd_completion;
-  u8 direction;
-  int ret;
-
-  memset(&create_cmd, 0x0, sizeof(create_cmd));
-
-  create_cmd.aq_common_descriptor.opcode = ENA_ADMIN_CREATE_SQ;
-
-  if (io_sq->direction == ENA_COM_IO_QUEUE_DIRECTION_TX)
-    direction = ENA_ADMIN_SQ_DIRECTION_TX;
-  else
-    direction = ENA_ADMIN_SQ_DIRECTION_RX;
-
-  create_cmd.sq_identity |=
-      ENA_FIELD_PREP(direction, ENA_ADMIN_AQ_CREATE_SQ_CMD_SQ_DIRECTION_MASK,
-                     ENA_ADMIN_AQ_CREATE_SQ_CMD_SQ_DIRECTION_SHIFT);
-
-  create_cmd.sq_caps_2 |=
-      io_sq->mem_queue_type & ENA_ADMIN_AQ_CREATE_SQ_CMD_PLACEMENT_POLICY_MASK;
-
-  create_cmd.sq_caps_2 |=
-      ENA_FIELD_PREP(ENA_ADMIN_COMPLETION_POLICY_DESC,
-                     ENA_ADMIN_AQ_CREATE_SQ_CMD_COMPLETION_POLICY_MASK,
-                     ENA_ADMIN_AQ_CREATE_SQ_CMD_COMPLETION_POLICY_SHIFT);
-
-  create_cmd.sq_caps_3 |=
-      ENA_ADMIN_AQ_CREATE_SQ_CMD_IS_PHYSICALLY_CONTIGUOUS_MASK;
-
-  create_cmd.cq_idx = cq_idx;
-  create_cmd.sq_depth = io_sq->q_depth;
-
-  if (io_sq->mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_HOST) {
-    ret = ena_com_mem_addr_set(ena_dev, &create_cmd.sq_ba,
-                               io_sq->desc_addr.phys_addr);
-    if (unlikely(ret)) {
-      ena_trc_err(ena_dev, "Memory address set failed\n");
-      return ret;
-    }
-  }
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&create_cmd, sizeof(create_cmd),
-      (struct ena_admin_acq_entry *)&cmd_completion, sizeof(cmd_completion));
-  if (unlikely(ret)) {
-    ena_trc_err(ena_dev, "Failed to create IO SQ. error: %d\n", ret);
-    return ret;
-  }
-
-  io_sq->idx = cmd_completion.sq_idx;
-
-  io_sq->db_addr =
-      (u32 __iomem *)((uintptr_t)ena_dev->reg_bar +
-                      (uintptr_t)cmd_completion.sq_doorbell_offset);
-
-  if (io_sq->mem_queue_type == ENA_ADMIN_PLACEMENT_POLICY_DEV) {
-    io_sq->desc_addr.pbuf_dev_addr =
-        (u8 __iomem *)((uintptr_t)ena_dev->mem_bar +
-                       cmd_completion.llq_descriptors_offset);
-  }
-
-  ena_trc_dbg(ena_dev, "Created sq[%u], depth[%u]\n", io_sq->idx,
-              io_sq->q_depth);
-
-  return ret;
-}
-
-static int ena_com_ind_tbl_convert_to_device(struct ena_com_dev *ena_dev) {
-  struct ena_rss *rss = &ena_dev->rss;
-  struct ena_com_io_sq *io_sq;
-  u16 qid;
-  int i;
-
-  for (i = 0; i < 1 << rss->tbl_log_size; i++) {
-    qid = rss->host_rss_ind_tbl[i];
-    if (qid >= ENA_TOTAL_NUM_QUEUES)
-      return ENA_COM_INVAL;
-
-    io_sq = &ena_dev->io_sq_queues[qid];
-
-    if (io_sq->direction != ENA_COM_IO_QUEUE_DIRECTION_RX)
-      return ENA_COM_INVAL;
-
-    rss->rss_ind_tbl[i].cq_idx = io_sq->idx;
-  }
-
-  return 0;
 }
 
 /*****************************************************************************/
@@ -1131,52 +721,6 @@ int ena_com_execute_admin_command(struct ena_com_admin_queue *admin_queue,
   return ret;
 }
 
-int ena_com_create_io_cq(struct ena_com_dev *ena_dev,
-                         struct ena_com_io_cq *io_cq) {
-  struct ena_com_admin_queue *admin_queue = &ena_dev->admin_queue;
-  struct ena_admin_aq_create_cq_cmd create_cmd;
-  struct ena_admin_acq_create_cq_resp_desc cmd_completion;
-  int ret;
-
-  memset(&create_cmd, 0x0, sizeof(create_cmd));
-
-  create_cmd.aq_common_descriptor.opcode = ENA_ADMIN_CREATE_CQ;
-
-  create_cmd.cq_caps_2 |= (io_cq->cdesc_entry_size_in_bytes / 4) &
-                          ENA_ADMIN_AQ_CREATE_CQ_CMD_CQ_ENTRY_SIZE_WORDS_MASK;
-  create_cmd.cq_caps_1 |=
-      ENA_ADMIN_AQ_CREATE_CQ_CMD_INTERRUPT_MODE_ENABLED_MASK;
-
-  create_cmd.msix_vector = io_cq->msix_vector;
-  create_cmd.cq_depth = io_cq->q_depth;
-
-  ret = ena_com_mem_addr_set(ena_dev, &create_cmd.cq_ba,
-                             io_cq->cdesc_addr.phys_addr);
-  if (unlikely(ret)) {
-    ena_trc_err(ena_dev, "Memory address set failed\n");
-    return ret;
-  }
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&create_cmd, sizeof(create_cmd),
-      (struct ena_admin_acq_entry *)&cmd_completion, sizeof(cmd_completion));
-  if (unlikely(ret)) {
-    ena_trc_err(ena_dev, "Failed to create IO CQ. error: %d\n", ret);
-    return ret;
-  }
-
-  io_cq->idx = cmd_completion.cq_idx;
-
-  io_cq->unmask_reg =
-      (u32 __iomem *)((uintptr_t)ena_dev->reg_bar +
-                      cmd_completion.cq_interrupt_unmask_register_offset);
-
-  ena_trc_dbg(ena_dev, "Created cq[%u], depth[%u]\n", io_cq->idx,
-              io_cq->q_depth);
-
-  return ret;
-}
-
 void ena_com_abort_admin_commands(struct ena_com_dev *ena_dev) {
   struct ena_com_admin_queue *admin_queue = &ena_dev->admin_queue;
   struct ena_comp_ctx *comp_ctx;
@@ -1206,29 +750,6 @@ void ena_com_wait_for_abort_completion(struct ena_com_dev *ena_dev) {
     ENA_SPINLOCK_LOCK(admin_queue->q_lock, flags);
   }
   ENA_SPINLOCK_UNLOCK(admin_queue->q_lock, flags);
-}
-
-int ena_com_destroy_io_cq(struct ena_com_dev *ena_dev,
-                          struct ena_com_io_cq *io_cq) {
-  struct ena_com_admin_queue *admin_queue = &ena_dev->admin_queue;
-  struct ena_admin_aq_destroy_cq_cmd destroy_cmd;
-  struct ena_admin_acq_destroy_cq_resp_desc destroy_resp;
-  int ret;
-
-  memset(&destroy_cmd, 0x0, sizeof(destroy_cmd));
-
-  destroy_cmd.cq_idx = io_cq->idx;
-  destroy_cmd.aq_common_descriptor.opcode = ENA_ADMIN_DESTROY_CQ;
-
-  ret = ena_com_execute_admin_command(
-      admin_queue, (struct ena_admin_aq_entry *)&destroy_cmd,
-      sizeof(destroy_cmd), (struct ena_admin_acq_entry *)&destroy_resp,
-      sizeof(destroy_resp));
-
-  if (unlikely(ret && (ret != ENA_COM_NO_DEVICE)))
-    ena_trc_err(ena_dev, "Failed to destroy IO CQ. error: %d\n", ret);
-
-  return ret;
 }
 
 void ena_com_set_admin_running_state(struct ena_com_dev *ena_dev, bool state) {
@@ -1567,80 +1088,6 @@ error:
   return ret;
 }
 
-int ena_com_create_io_queue(struct ena_com_dev *ena_dev,
-                            struct ena_com_create_io_ctx *ctx) {
-  struct ena_com_io_sq *io_sq;
-  struct ena_com_io_cq *io_cq;
-  int ret;
-
-  if (unlikely(ctx->qid >= ENA_TOTAL_NUM_QUEUES)) {
-    ena_trc_err(ena_dev, "Qid (%d) is bigger than max num of queues (%d)\n",
-                ctx->qid, ENA_TOTAL_NUM_QUEUES);
-    return ENA_COM_INVAL;
-  }
-
-  io_sq = &ena_dev->io_sq_queues[ctx->qid];
-  io_cq = &ena_dev->io_cq_queues[ctx->qid];
-
-  memset(io_sq, 0x0, sizeof(*io_sq));
-  memset(io_cq, 0x0, sizeof(*io_cq));
-
-  /* Init CQ */
-  io_cq->q_depth = ctx->queue_size;
-  io_cq->direction = ctx->direction;
-  io_cq->qid = ctx->qid;
-
-  io_cq->msix_vector = ctx->msix_vector;
-
-  io_sq->q_depth = ctx->queue_size;
-  io_sq->direction = ctx->direction;
-  io_sq->qid = ctx->qid;
-
-  io_sq->mem_queue_type = ctx->mem_queue_type;
-
-  ret = ena_com_init_io_sq(ena_dev, ctx, io_sq);
-  if (unlikely(ret))
-    goto error;
-  ret = ena_com_init_io_cq(ena_dev, ctx, io_cq);
-  if (unlikely(ret))
-    goto error;
-
-  ret = ena_com_create_io_cq(ena_dev, io_cq);
-  if (unlikely(ret))
-    goto error;
-
-  ret = ena_com_create_io_sq(ena_dev, io_sq, io_cq->idx);
-  if (unlikely(ret))
-    goto destroy_io_cq;
-
-  return 0;
-
-destroy_io_cq:
-  ena_com_destroy_io_cq(ena_dev, io_cq);
-error:
-  ena_com_io_queue_free(ena_dev, io_sq, io_cq);
-  return ret;
-}
-
-void ena_com_destroy_io_queue(struct ena_com_dev *ena_dev, u16 qid) {
-  struct ena_com_io_sq *io_sq;
-  struct ena_com_io_cq *io_cq;
-
-  if (unlikely(qid >= ENA_TOTAL_NUM_QUEUES)) {
-    ena_trc_err(ena_dev, "Qid (%d) is bigger than max num of queues (%d)\n",
-                qid, ENA_TOTAL_NUM_QUEUES);
-    return;
-  }
-
-  io_sq = &ena_dev->io_sq_queues[qid];
-  io_cq = &ena_dev->io_cq_queues[qid];
-
-  ena_com_destroy_io_sq(ena_dev, io_sq);
-  ena_com_destroy_io_cq(ena_dev, io_cq);
-
-  ena_com_io_queue_free(ena_dev, io_sq, io_cq);
-}
-
 static int ena_get_dev_stats(struct ena_com_dev *ena_dev,
                              struct ena_com_stats_ctx *ctx,
                              enum ena_admin_get_stats_type type) {
@@ -1692,13 +1139,10 @@ int ena_com_get_dev_attr_feat(
 
     memcpy(&get_feat_ctx->max_queue_ext, &get_resp.u.max_queue_ext,
            sizeof(get_resp.u.max_queue_ext));
-    ena_dev->tx_max_header_size =
-        get_resp.u.max_queue_ext.max_queue_ext.max_tx_header_size;
   } else {
     rc = ena_com_get_feature(ena_dev, &get_resp, ENA_ADMIN_MAX_QUEUES_NUM, 0);
     memcpy(&get_feat_ctx->max_queues, &get_resp.u.max_queue,
            sizeof(get_resp.u.max_queue));
-    ena_dev->tx_max_header_size = get_resp.u.max_queue.max_header_size;
 
     if (rc)
       return rc;
@@ -2166,10 +1610,7 @@ int ena_com_indirect_table_fill_entry(struct ena_com_dev *ena_dev,
   if (unlikely(entry_idx >= (1 << rss->tbl_log_size)))
     return ENA_COM_INVAL;
 
-  if (unlikely((entry_value > ENA_TOTAL_NUM_QUEUES)))
-    return ENA_COM_INVAL;
-
-  rss->host_rss_ind_tbl[entry_idx] = entry_value;
+  rss->rss_ind_tbl[entry_idx].cq_idx = entry_value;
 
   return 0;
 }
@@ -2186,13 +1627,6 @@ int ena_com_indirect_table_set(struct ena_com_dev *ena_dev) {
     ena_trc_dbg(ena_dev, "Feature %d isn't supported\n",
                 ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG);
     return ENA_COM_UNSUPPORTED;
-  }
-
-  ret = ena_com_ind_tbl_convert_to_device(ena_dev);
-  if (ret) {
-    ena_trc_err(ena_dev,
-                "Failed to convert host indirection table to device table\n");
-    return ret;
   }
 
   memset(&cmd, 0x0, sizeof(cmd));
@@ -2326,33 +1760,4 @@ int ena_com_set_host_attributes(struct ena_com_dev *ena_dev) {
     ena_trc_err(ena_dev, "Failed to set host attributes: %d\n", ret);
 
   return ret;
-}
-
-int ena_com_config_dev_mode(struct ena_com_dev *ena_dev,
-                            struct ena_admin_feature_llq_desc *llq_features,
-                            struct ena_llq_configurations *llq_default_cfg) {
-  struct ena_com_llq_info *llq_info = &ena_dev->llq_info;
-  int rc;
-
-  if (!llq_features->max_llq_num) {
-    ena_dev->tx_mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_HOST;
-    return 0;
-  }
-
-  rc = ena_com_config_llq_info(ena_dev, llq_features, llq_default_cfg);
-  if (unlikely(rc))
-    return rc;
-
-  ena_dev->tx_max_header_size =
-      llq_info->desc_list_entry_size -
-      (llq_info->descs_num_before_header * sizeof(struct ena_eth_io_tx_desc));
-
-  if (unlikely(ena_dev->tx_max_header_size == 0)) {
-    ena_trc_err(ena_dev, "The size of the LLQ entry is smaller than needed\n");
-    return ENA_COM_INVAL;
-  }
-
-  ena_dev->tx_mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_DEV;
-
-  return 0;
 }

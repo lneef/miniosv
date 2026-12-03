@@ -324,7 +324,10 @@ bool configure_port(port_info &info) {
     }
   }
 
-  if (ena::rss_init(adapter, config.nb_cores)) {
+  std::vector<const ena::rx_queue *> rx_queues;
+  for (const auto &tb : info.thread_blocks)
+    rx_queues.push_back(&tb->qp.rx);
+  if (ena::rss_init(adapter, rx_queues)) {
     printf("rss init failed\n");
     return false;
   }
@@ -344,8 +347,8 @@ bool configure_port(port_info &info) {
 }
 
 void close_port(port_info &info) {
-  for (u16 i = 0; i < info.thread_blocks.size(); ++i)
-    ena::destroy_qp(info.adapter, i, info.thread_blocks[i]->qp);
+  for (auto &tb : info.thread_blocks)
+    ena::destroy_qp(info.adapter, tb->qp);
 }
 
 // Hands the buffers of completed sends back to their owner and their LLQ

@@ -8,10 +8,6 @@
 
 #include "ena_plat.h"
 
-#define ENA_MAX_NUM_IO_QUEUES 128U
-/* We need to queues for each IO (on for Tx and one for Rx) */
-#define ENA_TOTAL_NUM_QUEUES (2 * (ENA_MAX_NUM_IO_QUEUES))
-
 #define ENA_MAX_HANDLERS 256
 
 #define ENA_MAX_PHYS_ADDR_SIZE_BITS 48
@@ -34,82 +30,6 @@
 #define ENA_HASH_KEY_SIZE 40
 
 #define ENA_FEATURE_MAX_QUEUE_EXT_VER 1
-
-struct ena_llq_configurations {
-  enum ena_admin_llq_header_location llq_header_location;
-  enum ena_admin_llq_ring_entry_size llq_ring_entry_size;
-  enum ena_admin_llq_stride_ctrl llq_stride_ctrl;
-  enum ena_admin_llq_num_descs_before_header llq_num_decs_before_header;
-  u16 llq_ring_entry_size_value;
-};
-
-enum queue_direction {
-  ENA_COM_IO_QUEUE_DIRECTION_TX,
-  ENA_COM_IO_QUEUE_DIRECTION_RX
-};
-
-struct ena_com_io_desc_addr {
-  u8 __iomem *pbuf_dev_addr; /* LLQ address */
-  u8 *virt_addr;
-  dma_addr_t phys_addr;
-  ena_mem_handle_t mem_handle;
-};
-
-struct ena_com_llq_info {
-  u16 header_location_ctrl;
-  u16 desc_stride_ctrl;
-  u16 desc_list_entry_size_ctrl;
-  u16 desc_list_entry_size;
-  u16 descs_num_before_header;
-  u16 max_entries_in_tx_burst;
-};
-
-struct ena_com_io_cq {
-  struct ena_com_io_desc_addr cdesc_addr;
-  void *bus;
-
-  /* Interrupt unmask register */
-  u32 __iomem *unmask_reg;
-
-  /* The value to write to the above register to unmask
-   * the interrupt of this queue
-   */
-  u32 msix_vector ____cacheline_aligned;
-
-  enum queue_direction direction;
-
-  u16 q_depth;
-  /* Caller qid */
-  u16 qid;
-
-  /* Device queue index */
-  u16 idx;
-  u16 head;
-  u8 phase;
-  u8 cdesc_entry_size_in_bytes;
-
-} ____cacheline_aligned;
-
-struct ena_com_io_sq {
-  struct ena_com_io_desc_addr desc_addr;
-  void *bus;
-
-  u32 __iomem *db_addr;
-
-  enum queue_direction direction;
-  enum ena_admin_placement_policy_type mem_queue_type;
-
-  struct ena_com_llq_info llq_info;
-
-  u16 q_depth;
-  u16 qid;
-
-  u16 idx;
-  u16 tail;
-  u16 next_to_comp;
-  u8 phase;
-  u8 desc_entry_size;
-} ____cacheline_aligned;
 
 struct ena_com_admin_cq {
   struct ena_admin_acq_entry *entries;
@@ -180,7 +100,6 @@ struct ena_com_mmio_read {
 
 struct ena_rss {
   /* Indirect table */
-  u16 *host_rss_ind_tbl;
   struct ena_admin_rss_ind_table_entry *rss_ind_tbl;
   dma_addr_t rss_ind_tbl_dma_addr;
   ena_mem_handle_t rss_ind_tbl_mem_handle;
@@ -210,15 +129,9 @@ struct ena_host_attribute {
 struct ena_com_dev {
   struct ena_com_admin_queue admin_queue;
   struct ena_com_aenq aenq;
-  struct ena_com_io_cq io_cq_queues[ENA_TOTAL_NUM_QUEUES];
-  struct ena_com_io_sq io_sq_queues[ENA_TOTAL_NUM_QUEUES];
   u8 __iomem *reg_bar;
-  void __iomem *mem_bar;
   void *dmadev;
   void *bus;
-
-  enum ena_admin_placement_policy_type tx_mem_queue_type;
-  u32 tx_max_header_size;
 
   u32 ena_min_poll_delay_us;
 
@@ -230,7 +143,6 @@ struct ena_com_dev {
   u32 dma_addr_bits;
 
   struct ena_host_attribute host_attr;
-  struct ena_com_llq_info llq_info;
 };
 
 struct ena_com_dev_get_features_ctx {
@@ -240,15 +152,6 @@ struct ena_com_dev_get_features_ctx {
   struct ena_admin_feature_aenq_desc aenq;
   struct ena_admin_feature_offload_desc offload;
   struct ena_admin_feature_llq_desc llq;
-};
-
-struct ena_com_create_io_ctx {
-  enum ena_admin_placement_policy_type mem_queue_type;
-  enum queue_direction direction;
-  int numa_node;
-  u32 msix_vector;
-  u16 queue_size;
-  u16 qid;
 };
 
 typedef void (*ena_aenq_handler)(void *data,
@@ -325,23 +228,6 @@ void ena_com_admin_destroy(struct ena_com_dev *ena_dev);
  */
 int ena_com_dev_reset(struct ena_com_dev *ena_dev,
                       enum ena_regs_reset_reason_types reset_reason);
-
-/* ena_com_create_io_queue - Create io queue.
- * @ena_dev: ENA communication layer struct
- * @ctx - create context structure
- *
- * Create the submission and the completion queues.
- *
- * @return - 0 on success, negative value on failure.
- */
-int ena_com_create_io_queue(struct ena_com_dev *ena_dev,
-                            struct ena_com_create_io_ctx *ctx);
-
-/* ena_com_destroy_io_queue - Destroy IO queue with the queue id - qid.
- * @ena_dev: ENA communication layer struct
- * @qid - the caller virtual queue id.
- */
-void ena_com_destroy_io_queue(struct ena_com_dev *ena_dev, u16 qid);
 
 /* ena_com_admin_aenq_enable - ENAble asynchronous event notifications
  * @ena_dev: ENA communication layer struct
@@ -540,7 +426,7 @@ int ena_com_set_default_hash_ctrl(struct ena_com_dev *ena_dev);
  * indirection table
  * @ena_dev: ENA communication layer struct.
  * @entry_idx - indirection table entry.
- * @entry_value - redirection value
+ * @entry_value - device index of the Rx submission queue to redirect to
  *
  * Fill a single entry of the RSS indirection table in the ena_dev resources.
  * To flush the indirection table to the device, the called should call
@@ -583,28 +469,6 @@ void ena_com_delete_host_info(struct ena_com_dev *ena_dev);
  */
 int ena_com_set_host_attributes(struct ena_com_dev *ena_dev);
 
-/* ena_com_create_io_cq - Create io completion queue.
- * @ena_dev: ENA communication layer struct
- * @io_cq - io completion queue handler
-
- * Create IO completion queue.
- *
- * @return - 0 on success, negative value on failure.
- */
-int ena_com_create_io_cq(struct ena_com_dev *ena_dev,
-                         struct ena_com_io_cq *io_cq);
-
-/* ena_com_destroy_io_cq - Destroy io completion queue.
- * @ena_dev: ENA communication layer struct
- * @io_cq - io completion queue handler
-
- * Destroy IO completion queue.
- *
- * @return - 0 on success, negative value on failure.
- */
-int ena_com_destroy_io_cq(struct ena_com_dev *ena_dev,
-                          struct ena_com_io_cq *io_cq);
-
 /* ena_com_execute_admin_command - Execute admin command
  * @admin_queue: admin queue.
  * @cmd: the admin command to execute.
@@ -624,15 +488,16 @@ int ena_com_execute_admin_command(struct ena_com_admin_queue *admin_queue,
                                   struct ena_admin_acq_entry *cmd_comp,
                                   size_t cmd_comp_size);
 
-/* ena_com_config_dev_mode - Configure the placement policy of the device.
+/* ena_com_mem_addr_set - Fill the address of host memory in a command.
  * @ena_dev: ENA communication layer struct
- * @llq_features: LLQ feature descriptor, retrieve via
- *		   ena_com_get_dev_attr_feat.
- * @ena_llq_config: The default driver LLQ parameters configurations
+ * @ena_addr: the address field of the command
+ * @addr: the address
+ *
+ * @return - 0 on success, ENA_COM_INVAL if the address has more bits than the
+ * device supports.
  */
-int ena_com_config_dev_mode(struct ena_com_dev *ena_dev,
-                            struct ena_admin_feature_llq_desc *llq_features,
-                            struct ena_llq_configurations *llq_default_config);
+int ena_com_mem_addr_set(struct ena_com_dev *ena_dev,
+                         struct ena_common_mem_addr *ena_addr, dma_addr_t addr);
 
 /* ena_com_get_cap - query whether device supports a capability.
  * @ena_dev: ENA communication layer struct
@@ -643,37 +508,6 @@ int ena_com_config_dev_mode(struct ena_com_dev *ena_dev,
 static inline bool ena_com_get_cap(struct ena_com_dev *ena_dev,
                                    enum ena_admin_aq_caps_id cap_id) {
   return !!(ena_dev->capabilities & BIT(cap_id));
-}
-
-/* ena_com_update_intr_reg - Prepare interrupt register
- * @intr_reg: interrupt register to update.
- * @rx_delay_interval: Rx interval in usecs
- * @tx_delay_interval: Tx interval in usecs
- * @unmask: unmask enable/disable
- * @no_moderation_update: 0 - Indicates that any of the TX/RX intervals was
- *                        updated, 1 - otherwise
- *
- * Prepare interrupt update register with the supplied parameters.
- */
-static inline void ena_com_update_intr_reg(struct ena_eth_io_intr_reg *intr_reg,
-                                           u32 rx_delay_interval,
-                                           u32 tx_delay_interval, bool unmask,
-                                           bool no_moderation_update) {
-  intr_reg->intr_control = 0;
-  intr_reg->intr_control |=
-      rx_delay_interval & ENA_ETH_IO_INTR_REG_RX_INTR_DELAY_MASK;
-
-  intr_reg->intr_control |=
-      ENA_FIELD_PREP(tx_delay_interval, ENA_ETH_IO_INTR_REG_TX_INTR_DELAY_MASK,
-                     ENA_ETH_IO_INTR_REG_TX_INTR_DELAY_SHIFT);
-
-  if (unmask)
-    intr_reg->intr_control |= ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK;
-
-  intr_reg->intr_control |=
-      ENA_FIELD_PREP(((u32)no_moderation_update),
-                     ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_MASK,
-                     ENA_ETH_IO_INTR_REG_NO_MODERATION_UPDATE_SHIFT);
 }
 
 #if defined(__cplusplus)

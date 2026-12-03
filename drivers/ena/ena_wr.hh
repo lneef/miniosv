@@ -58,6 +58,9 @@ struct sq {
   volatile u32 *db;
   ring_pos tail;
   u16 next_to_comp = 0;
+  // The device's index of the queue: what destroys it and what the RSS
+  // table names it by.
+  u16 idx = 0;
 
   // One entry of the ring stays unused.
   u16 free() const { return tail.depth - 1 - u16(tail.idx - next_to_comp); }
@@ -110,6 +113,8 @@ concept completion_desc = requires(const volatile Cdesc &d) {
 template <completion_desc Cdesc> struct cq {
   const Cdesc *ring;
   ring_pos head;
+  // The device's index of the queue.
+  u16 idx = 0;
 
   const Cdesc *next() const {
     const Cdesc *entry = &ring[head.slot()];
