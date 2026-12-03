@@ -9,6 +9,7 @@
 #define MMU_DEFS_HH
 
 #include <stdint.h>
+#include <cassert>
 #include <atomic>
 #include <osv/rcu.hh>
 #include <osv/virt_to_phys.hh>

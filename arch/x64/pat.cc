@@ -69,17 +69,20 @@ constexpr u64 pat_value = [] {
 // The slot a caching mode selects.
 constexpr auto cache_slot = [] {
   enum_array<mattr, pat_slot, mattr_count> slot;
-  slot[mattr::normal] = pat_slot::none;
+  slot[mattr::wb] = pat_slot::none;
   slot[mattr::wc] = pat_slot::pwt;
+  slot[mattr::uc] = pat_slot::pcd_pwt;
   return slot;
 }();
 
-static_assert(layout[cache_slot[mattr::normal]] == memtype::wb);
+static_assert(layout[cache_slot[mattr::wb]] == memtype::wb);
 static_assert(layout[cache_slot[mattr::wc]] == memtype::wc);
-// make_pte() relies on both: a normal pte has no cache bits, and no mode needs
+static_assert(layout[cache_slot[mattr::uc]] == memtype::uc);
+// make_pte() relies on both: a wb pte has no cache bits, and no mode needs
 // the PAT bit, which is bit 7 of a 4K leaf but bit 12 of a large one.
-static_assert(cache_slot[mattr::normal] == pat_slot::none);
+static_assert(cache_slot[mattr::wb] == pat_slot::none);
 static_assert(cache_slot[mattr::wc] < pat_slot::pat);
+static_assert(cache_slot[mattr::uc] < pat_slot::pat);
 
 // PWT and PCD are bits 0 and 1 of a slot number and bits 3 and 4 of a pte.
 constexpr unsigned pte_pwt_shift = 3;

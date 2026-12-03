@@ -51,21 +51,13 @@ u64 mmio_getq(mmioaddr_t addr)
     return (*reinterpret_cast<volatile u64*>(addr));
 }
 
-mmioaddr_t mmio_map(u64 paddr, size_t size_bytes, const char* name)
+mmioaddr_t mmio_map(u64 paddr, size_t size_bytes, const char* name,
+                    mmu::mattr mem_attr)
 {
     char* map_to = mmu::phys_mem + paddr;
-    linear_map(map_to, paddr, size_bytes, name);
+    linear_map(map_to, paddr, size_bytes, name, mmu::page_size, mem_attr);
     return map_to;
 }
-
-#ifdef __x86_64__
-mmioaddr_t mmio_map_wc(u64 paddr, size_t size_bytes, const char* name)
-{
-    char* map_to = mmu::phys_mem + paddr;
-    linear_map(map_to, paddr, size_bytes, name, mmu::page_size, mmu::mattr::wc);
-    return map_to;
-}
-#endif
 
 void mmio_unmap(mmioaddr_t addr, size_t size_bytes)
 {

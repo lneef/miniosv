@@ -1474,7 +1474,7 @@ std::string sysfs_linear_maps() {
     std::string output;
     WITH_LOCK(linear_vma_set_mutex.for_read()) {
         for(auto *vma : linear_vma_set) {
-            char mattr = vma->_mem_attr == mmu::mattr::normal ? 'n' : 'd';
+            char mattr = vma->_mem_attr == mmu::mattr_default ? 'n' : 'd';
             output += osv::sprintf("%18p %18p %12x rwxp %c %s\n",
                 vma->_virt_addr, (void*)vma->_phys_addr, vma->_size, mattr, vma->_name.c_str());
         }

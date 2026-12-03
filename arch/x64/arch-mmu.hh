@@ -15,11 +15,12 @@ constexpr uint8_t rsvd_bits_used = 1;
 constexpr uint8_t max_phys_bits = 52 - rsvd_bits_used;
 
 enum class mattr {
-    normal,
+    wb, // write-back
     wc, // write-combining
+    uc, // uncacheable
 };
-constexpr std::size_t mattr_count = 2;
-constexpr mattr mattr_default = mattr::normal;
+constexpr std::size_t mattr_count = 3;
+constexpr mattr mattr_default = mattr::wb;
 
 // The pte bits of a caching mode (arch/x64/pat.cc): PWT and PCD only, which a
 // 4K and a large leaf have in the same place.

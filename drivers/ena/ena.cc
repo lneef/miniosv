@@ -44,6 +44,9 @@ constexpr u32 max_io_queue_pairs = 128;
 // The MSI-X entry of a queue without an interrupt, as in the DPDK driver.
 constexpr u32 msix_entry_none = std::numeric_limits<u32>::max();
 
+// BARs are numbered from 1.
+constexpr int pci_bar_count = 6;
+
 // apic_driver::compose_msix() takes the destination as u8.
 constexpr u32 max_msix_apic_id = std::numeric_limits<u8>::max();
 
@@ -551,25 +554,33 @@ void ena_set_max_mtu(struct ena_adapter *adapter) {
     tprintf_i("ena", "MTU %u", adapter->max_mtu);
 }
 
+// Maps every BAR of the device.
+void ena_map_bars(pci::device *dev) {
+  for (int idx = 1; idx <= pci_bar_count; idx++) {
+    pci::bar *bar = dev->get_bar(idx);
+
+    if (!bar || !bar->is_mmio() || bar->is_mapped())
+      continue;
+    // The LLQ takes 64-bit stores that the CPU may merge, the rest are
+    // registers.
+    bar->map(idx == static_cast<int>(ena_bar::mem) ? mmu::mattr::wc
+                                                   : mmu::mattr::uc);
+  }
+}
+
 // The BAR's virtual address, NULL if the device has none.
-void *ena_map_bar(pci::device *dev, ena_bar which, bool write_combining) {
+void *ena_bar_addr(pci::device *dev, ena_bar which) {
   pci::bar *bar = dev->get_bar(static_cast<int>(which));
 
-  if (!bar || !bar->is_mmio())
+  if (!bar || !bar->is_mapped())
     return nullptr;
-  if (!bar->is_mapped()) {
-    if (write_combining)
-      bar->map_wc();
-    else
-      bar->map();
-  }
 
   return const_cast<void *>(bar->get_mmio());
 }
 
 void ena_unmap_bars(pci::device *dev) {
-  for (ena_bar which : {ena_bar::regs, ena_bar::mem}) {
-    pci::bar *bar = dev->get_bar(static_cast<int>(which));
+  for (int idx = 1; idx <= pci_bar_count; idx++) {
+    pci::bar *bar = dev->get_bar(idx);
 
     if (bar && bar->is_mapped())
       bar->unmap();
@@ -597,15 +608,16 @@ int ena_dev_init(struct ena_adapter *adapter) {
   void *dev_mem_base;
   int rc;
 
-  if (!ena_map_bar(pci_dev, ena_bar::regs, false)) {
+  // Before msix_enable(), which would map its table BAR with the default.
+  ena_map_bars(pci_dev);
+  if (!ena_bar_addr(pci_dev, ena_bar::regs)) {
     tprintf_e("ena", "Failed to access the registers BAR");
     return -ENXIO;
   }
   pci::bar &regs = *pci_dev->get_bar(static_cast<int>(ena_bar::regs));
 
-  // The LLQ is written with 64-bit stores that the CPU may merge. The
-  // memory BAR may be missing on devices without LLQ.
-  dev_mem_base = ena_map_bar(pci_dev, ena_bar::mem, true);
+  // The memory BAR may be missing on devices without LLQ.
+  dev_mem_base = ena_bar_addr(pci_dev, ena_bar::mem);
 
   rc = ena_device_init(adapter, regs, &get_feat_ctx);
   if (rc) {

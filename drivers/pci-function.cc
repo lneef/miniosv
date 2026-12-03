@@ -30,21 +30,12 @@ namespace pci {
     {
     }
 
-    void bar::map()
+    void bar::map(mmu::mattr mem_attr)
     {
         if (_is_mmio) {
-            _addr_mmio = mmio_map(get_addr64(), get_size(), "pci_bar");
+            _addr_mmio = mmio_map(get_addr64(), get_size(), "pci_bar", mem_attr);
         }
     }
-
-#ifdef __x86_64__
-    void bar::map_wc()
-    {
-        if (_is_mmio) {
-            _addr_mmio = mmio_map_wc(get_addr64(), get_size(), "pci_bar_wc");
-        }
-    }
-#endif
 
     void bar::unmap()
     {
@@ -642,7 +633,10 @@ namespace pci {
             return;
         }
 
-        msix_bar->map();
+        // A driver may have mapped it with its own attribute.
+        if (!msix_bar->is_mapped()) {
+            msix_bar->map();
+        }
 
         // Disabled intx assertions which is turned on by default
         disable_intx();
