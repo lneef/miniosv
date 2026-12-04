@@ -816,6 +816,14 @@ struct feature_rss_ind_table {
 };
 static_assert(sizeof(feature_rss_ind_table) == 16);
 
+struct feature_intr_moder_desc {
+  // interrupt delay granularity in usec
+  u16 intr_delay_resolution;
+
+  u16 reserved;
+};
+static_assert(sizeof(feature_intr_moder_desc) == 4);
+
 struct get_feat_cmd {
   aq_common_desc aq_common_descriptor;
 
@@ -861,6 +869,8 @@ struct get_feat_resp {
     feature_rss_flow_hash_function flow_hash_func;
 
     feature_rss_ind_table ind_table;
+
+    feature_intr_moder_desc intr_moderation;
   } u;
 };
 static_assert(sizeof(get_feat_resp) == 64);

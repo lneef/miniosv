@@ -45,6 +45,9 @@ struct benchmark_config {
   // Pong and receive sleep until the queue pair's interrupt instead of
   // polling an empty completion queue.
   bool irq = false;
+  // With irq: the time between an interrupt and the next for a completion.
+  std::chrono::microseconds rx_irq_delay{0};
+  std::chrono::microseconds tx_irq_delay{0};
   // Ping only: the peer, and the size of the IP packets to send.
   u8 dst_mac[mac_len] = {};
   u8 src_ip[4] = {10, 0, 0, 1};
@@ -318,8 +321,11 @@ bool configure_port(port_info &info) {
       attr.irq_ctx = &tb;
       attr.irq_cpu = sched::cpus[i];
     }
-    if (ena::create_qp(adapter, i, attr, tb.qp)) {
-      printf("queue pair setup failed\n");
+    // Without irq the driver refuses a delay.
+    attr.rx_irq_delay = config.rx_irq_delay;
+    attr.tx_irq_delay = config.tx_irq_delay;
+    if (int rc = ena::create_qp(adapter, i, attr, tb.qp)) {
+      printf("queue pair setup failed: %d\n", rc);
       return false;
     }
   }

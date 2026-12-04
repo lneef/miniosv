@@ -714,6 +714,31 @@ void test_qp_irq() {
     CHECK(probe.seen_by_handler == 0);
     CHECK(probe.unmask_reg == unmask);
   }
+
+  section("a queue pair with interrupt delays unmasks with them, not updated");
+  irq.unmask_value = ena::irq_unmask_value(20, 64, ena::irq_delays::keep);
+  probe.unmask_reg = 0;
+  irq();
+  CHECK(probe.calls == 3);
+  CHECK(eth_io::intr_reg::rx_intr_delay.get(probe.unmask_reg) == 20);
+  CHECK(eth_io::intr_reg::tx_intr_delay.get(probe.unmask_reg) == 64);
+  CHECK(probe.unmask_reg & eth_io::intr_reg::intr_unmask.mask);
+  CHECK(probe.unmask_reg & eth_io::intr_reg::no_moderation_update.mask);
+
+  section("the first unmask of a queue pair hands the delays to the device");
+  // As create_qp() unmasks once, without a call of the handler.
+  probe.unmask_reg = 0;
+  irq.unmask(ena::irq_delays::update);
+  CHECK(probe.calls == 3);
+  CHECK(probe.unmask_reg ==
+        ena::irq_unmask_value(20, 64, ena::irq_delays::update));
+  CHECK(!(probe.unmask_reg & eth_io::intr_reg::no_moderation_update.mask));
+
+  // The handler's unmasks keep the delays afterwards.
+  probe.unmask_reg = 0;
+  irq();
+  CHECK(probe.unmask_reg ==
+        ena::irq_unmask_value(20, 64, ena::irq_delays::keep));
 }
 
 // The registers BAR of a simulated device.

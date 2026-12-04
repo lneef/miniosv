@@ -163,6 +163,22 @@ nonblocking and serialize access to each queue. `qp_irq` unmasks through the
 Tx CQ after the callback. `destroy_qp()` masks the vector and waits for an
 RCU grace period before destroying the queues and releasing the vector.
 
+**Interrupt moderation.** `qp_attr::rx_irq_delay` and `tx_irq_delay` are fixed
+for the pair's lifetime. `create_qp()` hands them to the device with the first
+unmask. Later unmasks carry the same delays with `no_moderation_update` set,
+so the interrupt path stays one register write. A delay is divided by the
+device's resolution and rounded down, so one below the resolution is none. A
+positive delay returns `-EOPNOTSUPP` on a device without the feature. It
+returns `-EINVAL` on a polled pair or when its units exceed the 15-bit
+register field, as does a negative delay. Linux' adaptive Rx moderation
+(`net_dim` in `ena_adjust_adaptive_rx_intr_moderation()`) is not ported.
+
+Measured on c8in.large (2026-12-04, resolution 1 usec), not documented by the
+device: a delay is the minimum time between the pair's previous interrupt and
+the next one raised for a completion of that direction. A completion of the
+other direction still raises its interrupt after its own delay, and that
+interrupt reports both queues. Delays above 256 usec act like 256.
+
 **Removal and reset.** The caller destroys its pairs before adapter removal.
 `ena_remove()` requests a shutdown reset, stops admin callers and releases the
 event ring, admin rings and persistent DMA memory before unmapping the BARs.
@@ -179,7 +195,8 @@ and restore event subscriptions and RSS with the newly returned queue IDs.
 | `ena_com_tx_comp_req_id_get()`, `ena_com_comp_ack()` | `poll_send_cq(cq, wc)` fills `wc` with IDs and status and returns the completion count. The caller releases each completed ID's LLQ entries with `q.release(entries)` |
 | `ena_com_add_single_rx_desc()`, `ena_com_rx_pkt()` | `post_recv(q, wrs)` rings its own doorbell. `poll_recv_cq(cq, q, wc)` fills `wc` with ID, length, offset and status, releases Rx credits and returns the completion count |
 | `ena_com_cq_inc_head()`, phase checks | `ring_pos::advance()`, `cq::next()` |
-| `ena_com_update_intr_reg()`, `ena_com_unmask_intr()` | `qp_irq::unmask()` uses a fixed value with moderation updates disabled |
+| `ena_com_update_intr_reg()`, `ena_com_unmask_intr()` | `irq_unmask_value()` composes the register value. `qp_irq::unmask()` writes the pair's fixed one: with `irq_delays::update` once in `create_qp()`, with `irq_delays::keep` after every handler call |
+| `ena_com_init_interrupt_moderation()`, `ena_com_update_nonadaptive_moderation_interval_rx/tx()` | `ena_init_irq_moderation()` reads the delay unit into `adapter->irq_delay_resolution`. `create_qp()` converts `qp_attr::rx_irq_delay` and `tx_irq_delay` |
 
 Both post calls return the **number of requests accepted** from the start of
 the batch. Size the Tx ring so the largest send fits in its `depth - 1` usable

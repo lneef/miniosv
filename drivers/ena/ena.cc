@@ -10,6 +10,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <utility>
 
 #include <osv/aligned_new.hh>
 #include <osv/debug.h>
@@ -55,6 +56,9 @@ constexpr u8 max_queue_ext_version = 1;
 
 // The device reads the host info as one page.
 constexpr size_t host_info_size = 4096;
+
+// For a device that names no unit of its interrupt delays, in microseconds.
+constexpr u16 default_irq_delay_resolution = 1;
 
 constinit std::array<ena_adapter *, 32> ena_adapters{};
 
@@ -184,6 +188,7 @@ void ena_config_host_info(struct ena_adapter *adapter) {
 
   host_info->driver_supported_features =
       admin::host_info::rx_offset.mask |
+      admin::host_info::interrupt_moderation.mask |
       admin::host_info::rss_configurable_function_key.mask;
 
   // This runs before the device's features are read, so the command is not
@@ -539,6 +544,36 @@ int ena_check_offloads(struct ena_adapter *adapter,
   return 0;
 }
 
+// Reads the unit of the interrupt delays create_qp() takes.
+int ena_init_irq_moderation(struct ena_adapter *adapter) {
+  admin::get_feat_resp resp;
+  int rc;
+
+  // As Linux' ena_com_init_interrupt_moderation(): a device without the
+  // feature is no failure, queue pairs then take no delays.
+  rc = adapter->admin.get_feature(admin::aq_feature_id::interrupt_moderation,
+                                  resp);
+  if (rc == -EOPNOTSUPP) {
+    tprintf_i("ena", "No interrupt moderation");
+    return 0;
+  }
+  if (rc) {
+    tprintf_e("ena", "Failed to query interrupt moderation, rc: %d", rc);
+    return rc;
+  }
+
+  adapter->irq_delay_resolution = resp.u.intr_moderation.intr_delay_resolution;
+  if (!adapter->irq_delay_resolution) {
+    tprintf_e("ena", "Illegal interrupt delay resolution, using %u usec",
+              default_irq_delay_resolution);
+    adapter->irq_delay_resolution = default_irq_delay_resolution;
+  }
+
+  tprintf_i("ena", "Interrupt delay resolution %u usec",
+            adapter->irq_delay_resolution);
+  return 0;
+}
+
 // Sets the MTU to the largest the device takes.
 void ena_set_max_mtu(struct ena_adapter *adapter) {
   admin::set_feat_cmd cmd = {};
@@ -642,6 +677,10 @@ int ena_dev_init(struct ena_adapter *adapter) {
   }
 
   rc = ena_check_offloads(adapter, &get_feat_ctx.offload);
+  if (rc != 0)
+    goto err_device_destroy;
+
+  rc = ena_init_irq_moderation(adapter);
   if (rc != 0)
     goto err_device_destroy;
 
@@ -1020,9 +1059,35 @@ static int request_io_irq(ena_adapter *adapter, u16 index, sched::cpu *cpu,
   return 0;
 }
 
+// An error and a delay in the device's units of `resolution` microseconds.
+static constexpr std::pair<int, u32>
+irq_delay_units(std::chrono::microseconds delay, u16 resolution,
+                const field<u32> &reg_field) {
+  // No delay asks nothing of the device.
+  if (delay == delay.zero())
+    return {0, 0};
+  if (delay < delay.zero())
+    return {-EINVAL, 0};
+  // The device has no interrupt moderation.
+  if (!resolution)
+    return {-EOPNOTSUPP, 0};
+
+  // Rounded down as in Linux'
+  // ena_com_update_nonadaptive_moderation_interval(): a delay below the
+  // resolution is none. Linux' ena_com_update_intr_reg() masks off what does
+  // not fit the register field, here that is an error.
+  const u64 units = u64(delay.count()) / resolution;
+  if (units > reg_field.mask >> reg_field.shift)
+    return {-EINVAL, 0};
+
+  return {0, u32(units)};
+}
+
 int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
   u32 msix_entry = msix_entry_none;
   volatile u32 *unmask_reg;
+  u32 rx_delay = 0;
+  u32 tx_delay = 0;
   int rc;
 
   // `index` selects the pair's MSI-X entry, so no two live pairs share one.
@@ -1032,10 +1097,32 @@ int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
 
   q.irq = nullptr;
   if (attr.irq) {
+    const u16 resolution = adapter->irq_delay_resolution;
+
+    const auto [rx_rc, rx_units] = irq_delay_units(
+        attr.rx_irq_delay, resolution, eth_io::intr_reg::rx_intr_delay);
+    const auto [tx_rc, tx_units] = irq_delay_units(
+        attr.tx_irq_delay, resolution, eth_io::intr_reg::tx_intr_delay);
+
+    if (rx_rc || tx_rc) {
+      rc = rx_rc ? rx_rc : tx_rc;
+      tprintf_e("ena", "Refused interrupt delays rx %lld tx %lld usec, rc: %d",
+                static_cast<long long>(attr.rx_irq_delay.count()),
+                static_cast<long long>(attr.tx_irq_delay.count()), rc);
+      return rc;
+    }
+    rx_delay = rx_units;
+    tx_delay = tx_units;
+
     rc = request_io_irq(adapter, index, attr.irq_cpu, q.irq);
     if (rc)
       return rc;
     msix_entry = ENA_IO_IRQ_IDX(index);
+  } else if (attr.rx_irq_delay != attr.rx_irq_delay.zero() ||
+             attr.tx_irq_delay != attr.tx_irq_delay.zero()) {
+    // A polled pair has no interrupt to hold back.
+    tprintf_e("ena", "Interrupt delays on a queue pair without an interrupt");
+    return -EINVAL;
   }
 
   // As in Linux' ena_unmask_interrupt(), the Tx CQ reaches the vector.
@@ -1050,10 +1137,15 @@ int create_qp(ena_adapter *adapter, u16 index, const qp_attr &attr, qp &q) {
 
   // The pair is complete, so the handler may run from here on.
   if (q.irq) {
-    const qp_irq irq{attr.irq, attr.irq_ctx, unmask_reg};
+    const qp_irq irq{attr.irq, attr.irq_ctx, unmask_reg,
+                     irq_unmask_value(rx_delay, tx_delay, irq_delays::keep)};
 
     adapter->intr->assign_isr(q.irq, irq);
-    irq.unmask();
+    // The first unmask gives the device the delays, the handler's unmasks
+    // keep them. Linux' ena_unmask_interrupt() marks the delays as updated
+    // only after a change, its first unmask does not.
+    irq.unmask(adapter->irq_delay_resolution ? irq_delays::update
+                                             : irq_delays::keep);
     q.irq->msix_unmask_entries();
   }
   return 0;

@@ -6,6 +6,7 @@
 // path in ena_wr.hh. docs/ena-port.md describes the model.
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <span>
 
@@ -68,6 +69,9 @@ struct ena_adapter {
   // The Tx L4 checksum offload needs the pseudo header sum in the packet.
   bool l4_partial;
 
+  // Microseconds per unit of an interrupt delay, 0 without moderation.
+  u16 irq_delay_resolution = 0;
+
   u8 mac_addr[6];
 
   std::atomic<bool> link_status;
@@ -124,7 +128,35 @@ struct qp_attr {
   void *irq_ctx = nullptr;
   // The CPU the interrupt is delivered to. nullptr keeps the kernel's default.
   sched::cpu *irq_cpu = nullptr;
+  // The time between an interrupt and the next one for an Rx or a Tx
+  // completion. As measured on EC2, the device caps it at 256 us.
+  std::chrono::microseconds rx_irq_delay{0};
+  std::chrono::microseconds tx_irq_delay{0};
 };
+
+// What an unmask makes the device do with the delays in the register value.
+enum class irq_delays { keep, update };
+
+// The unmask register value with the delays in the device's units.
+constexpr u32 irq_unmask_value(u32 rx_delay, u32 tx_delay, irq_delays delays) {
+  // As Linux' ena_com_update_intr_reg(): the delays are always part of the
+  // value, no_moderation_update makes the device keep the ones it has.
+  return eth_io::intr_reg::rx_intr_delay.prep(rx_delay) |
+         eth_io::intr_reg::tx_intr_delay.prep(tx_delay) |
+         eth_io::intr_reg::intr_unmask.mask |
+         (delays == irq_delays::keep
+              ? eth_io::intr_reg::no_moderation_update.mask
+              : 0);
+}
+static_assert(irq_unmask_value(0, 0, irq_delays::keep) ==
+              (eth_io::intr_reg::intr_unmask.mask |
+               eth_io::intr_reg::no_moderation_update.mask));
+static_assert(irq_unmask_value(0, 0, irq_delays::update) ==
+              eth_io::intr_reg::intr_unmask.mask);
+static_assert(eth_io::intr_reg::rx_intr_delay.get(
+                  irq_unmask_value(20, 64, irq_delays::update)) == 20 &&
+              eth_io::intr_reg::tx_intr_delay.get(
+                  irq_unmask_value(20, 64, irq_delays::update)) == 64);
 
 // Calls the pair's handler and unmasks the interrupt again.
 struct qp_irq {
@@ -133,14 +165,18 @@ struct qp_irq {
   // The unmask register of one of the two CQs, which share the vector.
   volatile u32 *unmask_reg;
 
-  // No moderation: the delays are 0 and are not updated.
-  static constexpr u32 unmask_value =
-      eth_io::intr_reg::intr_unmask.mask |
-      eth_io::intr_reg::no_moderation_update.mask;
+  // The pair's delays, marked as the ones the device keeps.
+  u32 unmask_value = irq_unmask_value(0, 0, irq_delays::keep);
 
-  void unmask() const {
+  void unmask(irq_delays delays) const {
+    // Without the mark the device takes the delays of the value.
+    const u32 value =
+        delays == irq_delays::update
+            ? unmask_value & ~eth_io::intr_reg::no_moderation_update.mask
+            : unmask_value;
+
     processor::store_barrier();
-    mmio_setl(unmask_reg, unmask_value);
+    mmio_setl(unmask_reg, value);
   }
 
   void operator()() const {
@@ -148,7 +184,7 @@ struct qp_irq {
     // the pair's queues if nothing else does at the same time.
     handler(ctx);
     // The device has masked the interrupt when it fired.
-    unmask();
+    unmask(irq_delays::keep);
   }
 };
 
